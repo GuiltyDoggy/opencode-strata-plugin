@@ -61,6 +61,8 @@ type Snapshot = {
   at?: number
   /** consecutive failed polls (0 while healthy) */
   failures: number
+  /** short reason for the current failure streak, for display */
+  error?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +234,8 @@ export async function probeServer(endpoint: Endpoint): Promise<ServerKind> {
 // ---------------------------------------------------------------------------
 // Poller
 // ---------------------------------------------------------------------------
+// note: the old per-poll /health probe (server kind) is gone. each probe was
+// a second request per cycle; /metrics alone now proves the server is alive.
 
 export type PollState = {
   snapshot: Snapshot
@@ -256,12 +260,13 @@ export function createPoller(
   const backoffMs = opts.backoffMs ?? POLL_BACKOFF_MS
   const timeoutMs = opts.timeoutMs ?? POLL_TIMEOUT_MS
   const state: PollState = { snapshot: { failures: 0 }, kind: "unknown", contextSource: "engine" }
+  const url = `${endpoint.baseUrl}/metrics`
 
   let stopped = false
   let failures = 0
+  let lastError: string | undefined
   let inFlight = false
   let timer: ReturnType<typeof setTimeout> | undefined
-  let lastKindProbe = 0
 
   const setState = (mutate: () => void) => {
     mutate()
@@ -272,27 +277,28 @@ export function createPoller(
     if (inFlight || stopped) return
     inFlight = true
     try {
-      const metrics = (await getJson(`${endpoint.baseUrl}/metrics`, endpoint.apiKey, timeoutMs)) as Metrics
+      const metrics = (await getJson(url, endpoint.apiKey, timeoutMs)) as Metrics
       failures = 0
-
-      // probe the kind rarely: cheap and keeps the label current if the
-      // server restarts into a different implementation
-      const now = Date.now()
-      if (now - lastKindProbe > 30_000) {
-        lastKindProbe = now
-        state.kind = await probeServer(endpoint)
-      }
-
+      lastError = undefined
       setState(() => {
         state.snapshot = { metrics, at: Date.now(), failures: 0 }
       })
       schedule(intervalMs)
-    } catch {
+    } catch (err) {
       failures += 1
+      lastError = err instanceof Error ? err.message : String(err)
+      console.log(
+        `[strata.metrics] poll failed (${failures}): ${err && typeof err === "object" && "name" in err ? (err as any).name : "Error"}: ${lastError}`,
+      )
       setState(() => {
-        state.snapshot = { ...state.snapshot, failures }
+        state.snapshot = {
+          ...state.snapshot,
+          metrics: undefined,
+          failures,
+          error: lastError,
+        }
       })
-      schedule(Math.min(backoffMs, intervalMs + intervalMs * failures))
+      schedule(Math.min(backoffMs, intervalMs * failures))
     } finally {
       inFlight = false
     }
@@ -472,11 +478,11 @@ export default Plugin.define({
     const stopFns: Array<() => void> = []
     let disposePoller: (() => void) | undefined
 
-    const endpoint = await discoverServer(
+    const discovery = await discoverServer(
       (await context?.data?.location?.provider?.list?.(context?.location)) ?? (await context?.data?.location?.provider?.list?.()) ?? undefined,
       options,
     )
-    if (!endpoint) {
+    if (!discovery) {
       context?.ui?.toast?.show?.({
         variant: "error",
         title: "strata.metrics",
@@ -484,6 +490,7 @@ export default Plugin.define({
       })
       return
     }
+    const { endpoint, source } = discovery
 
     // -- reactive snapshot -------------------------------------------------
     // Solid signals give live updates when the host re-invokes the render
@@ -507,6 +514,9 @@ export default Plugin.define({
     }
 
     // -- poller -------------------------------------------------------------
+    console.log(
+      `[strata.metrics] polling ${endpoint.baseUrl} (source=${source}, auth=${endpoint.apiKey ? "bearer" : "none"})`,
+    )
     disposePoller = startPoller(endpoint, {
       onUpdate: (state: PollState) => {
         setValue(state)
@@ -543,11 +553,18 @@ export default Plugin.define({
   },
 })
 
-function startPoller(
-  endpoint: Endpoint,
+export function startPoller(
+  endpoint: Endpoint | DiscoveryResult,
   handlers: { onUpdate: (state: PollState) => void },
 ): () => void {
-  const poller = createPoller(endpoint, {
+  // accept either an Endpoint or the DiscoveryResult wrapper from
+  // discoverServer; the old code passed the wrapper, which produced the
+  // literal URL "<endpoint>/metrics" with endpoint undefined at runtime
+  const ep: Endpoint =
+    "endpoint" in endpoint && (endpoint as DiscoveryResult).endpoint?.baseUrl
+      ? (endpoint as DiscoveryResult).endpoint
+      : (endpoint as Endpoint)
+  const poller = createPoller(ep, {
     onUpdate: handlers.onUpdate,
   })
   return () => poller.dispose()
@@ -560,6 +577,12 @@ function renderBlock(
 ): any {
   const state = getValue()
   const showNa = state?.snapshot?.failures != null && state.snapshot.failures > 0
+  // stale grace: keep the last good read visible for ~10 s (the poller
+  // backoff window) before switching to n/a
+  const stale =
+    showNa && state?.snapshot?.metrics != null && state.snapshot.at != null
+      ? Date.now() - state.snapshot.at < POLL_BACKOFF_MS
+      : false
   const colors = themeColors(context)
 
   // the session context is derived live from the cached message data on the
@@ -569,19 +592,34 @@ function renderBlock(
     const route = context?.route?.current
     const sid =
       (route?.name === "session" ? (route?.params?.sessionID as string | undefined) : undefined) ??
-      context?.data?.session?.current?.()
+      (context?.data?.session?.current?.() as string | undefined)
     contextTokens = sessionContextTokens(context?.data, sid)
   } catch {}
   const maxCtx = state?.snapshot?.metrics?.engine?.max_context ?? null
-
-  const rows: Row[] = showNa
-    ? [
-        { label: "strata", value: "n/a" },
-        { label: "note", value: `${state!.snapshot.failures} failed poll(s)` },
-      ]
-    : buildRows(state, contextTokens, maxCtx)
-
   const width = SIDEBAR_WIDTH - 4
+
+  const rows: Row[] =
+    showNa && !stale
+      ? [
+          { label: "state", value: "n/a" },
+          {
+            label: "poll",
+            value: `${state!.snapshot.failures} failed, retrying`,
+          },
+          { label: "err", value: (state!.snapshot.error ?? "unreachable").slice(0, width - 8) },
+        ]
+      : buildRows(state, contextTokens, maxCtx)
+
+  if (stale && rows.length > 0) {
+    const first = rows[0]
+    rows[0] = {
+      ...first,
+      note: `stale ${Math.round((Date.now() - (state!.snapshot.at ?? Date.now())) / 1000)}s`,
+      warn: true,
+    }
+  }
+
+  // box + padding
   const labelWidth = Math.max(...rows.map((r) => r.label.length), 6)
   const lines = rows.map((row) => {
     const color = rowColor(row, colors) ?? colors.text
@@ -591,6 +629,9 @@ function renderBlock(
       <box flexDirection="row" width={width}>
         <text {...fgProps(colors.muted)}>{label}</text>
         <text {...fgProps(color)}>{value}</text>
+        {row.note && (
+          <text {...fgProps(row.warn ? colors.warning : colors.muted)}> {String(row.note)}</text>
+        )}
       </box>
     )
   })
