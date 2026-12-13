@@ -448,6 +448,10 @@ export function createPoller(
     inFlight = true
     try {
       const metrics = (await getJson(url, endpoint.apiKey, timeoutMs)) as Metrics
+      // remember the rolling means; the live fields null out ~10 s at idle
+      const live = metrics?.live
+      if (live?.tok_s_mean != null) keptMeans.decode = live.tok_s_mean
+      if (live?.prefill_tok_s_mean != null) keptMeans.prefill = live.prefill_tok_s_mean
       if (failures > 0) debugLine(`poll recovered after ${failures} failures`)
       failures = 0
       lastError = undefined
@@ -497,6 +501,12 @@ export function createPoller(
 let currentSlot: { id: number; tokens: number } | undefined
 /** false after the server answers /slots with 404 (no slot records). */
 let slotsSupported = true
+
+/** Rolling-window means, kept after the live fields null out at idle. */
+let keptMeans: { decode: number | null; prefill: number | null } = {
+  decode: null,
+  prefill: null,
+}
 
 /**
  * The context size for the bar: a busy slot's prompt size when a slot is
@@ -612,12 +622,27 @@ function buildRows(state: PollState | undefined, contextTokens: number | null, c
   }
 
   // ---- rates ----
+  // value: the instantaneous rate while active, else the rolling mean;
+  // the mean comes from the live fields, else the last seen value
   const decoding = phase === "generating"
   const reading = phase === "reading"
-  const decodeText = rate(live?.tok_s) ?? rate(live?.tok_s_mean) ?? "-"
-  const prefillText = rate(live?.prefill_tok_s_mean) ?? "-"
-  rows.push({ label: "decode", value: decodeText, note: decoding ? "live" : undefined })
-  rows.push({ label: "prefill", value: prefillText, note: reading ? "live" : undefined })
+  const decodeText = rate(live?.tok_s) ?? rate(live?.tok_s_mean) ?? rate(keptMeans.decode) ?? "-"
+  const prefillText = rate(live?.prefill_tok_s_mean) ?? rate(keptMeans.prefill) ?? "-"
+  rows.push({
+    label: "decode",
+    value: decodeText,
+    note:
+      decoding
+        ? "live"
+        : live?.tok_s == null && decodeText !== "-"
+          ? "mean"
+          : undefined,
+  })
+  rows.push({
+    label: "prefill",
+    value: prefillText,
+    note: reading ? "live" : prefillText !== "-" ? "mean" : undefined,
+  })
 
   // ---- VRAM ----
   const vram = memoryBar(hw?.gpu_mem_used, hw?.gpu_mem_total)
