@@ -18,6 +18,8 @@
  *   3. http://127.0.0.1:8080 with no authentication
  */
 import { Plugin } from "@opencode/plugin/tui"
+import { appendFileSync, readFileSync } from "node:fs"
+import { homedir } from "node:os"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -77,6 +79,8 @@ const WARN_RATIO = 0.7
 const CRIT_RATIO = 0.9
 const SIDEBAR_WIDTH = 42
 const FALLBACK_BASE_URL = "http://127.0.0.1:8080"
+/** failure diagnostics land here; the OpenCode log misses plugin console lines */
+const DEBUG_FILE = "/tmp/strata-metrics-debug.log"
 
 // ---------------------------------------------------------------------------
 // Formatting helpers
@@ -169,10 +173,15 @@ export async function discoverServer(
     }
   }
 
-  // 2. a provider whose id or name contains "strata"
-  const match = (providers ?? []).find(
-    (p: any) => /strata/i.test(`${p?.id ?? ""} ${p?.name ?? ""}`),
-  )
+  // 2. a provider whose id or name contains "strata"; the provider record
+  // in the plugin context can lack the key, so also read the user's config
+  // file from disk as a rescue
+  const cfgProviders = providersFromConfigFile()
+  const match =
+    (providers ?? []).find((p: any) => /strata/i.test(`${p?.id ?? ""} ${p?.name ?? ""}`)) ??
+    (Object.keys(cfgProviders).find((id) => /strata/i.test(id))
+      ? { id: Object.keys(cfgProviders).find((id) => /strata/i.test(id)), options: cfgProviders[Object.keys(cfgProviders).find((id) => /strata/i.test(id)) as string] }
+      : undefined)
   const opt = match?.options ?? match?.config?.options
   const base = opt?.baseURL ?? opt?.base_url
   if (base) {
@@ -181,6 +190,30 @@ export async function discoverServer(
       return { endpoint: { baseUrl: normalizeBaseUrl(base), apiKey: key }, source: "provider" }
     }
     return { endpoint: { baseUrl: normalizeBaseUrl(base) }, source: "provider" }
+  }
+
+  // 2b. a config-file provider matched by id only (no list supplied, or the
+  // list carried no baseURL); use its baseURL and key together
+  if (base == null && Object.keys(cfgProviders).length > 0) {
+    const id = Object.keys(cfgProviders).find((id) => /strata/i.test(id))
+    const o = id ? cfgProviders[id] : undefined
+    if (o?.baseURL) {
+      const endpoint = { baseUrl: normalizeBaseUrl(o.baseURL), apiKey: o.apiKey }
+      debugLine(`discovery via config-file: ${endpoint.baseUrl} key=${keyTag(endpoint.apiKey)}`)
+      return { endpoint, source: "config-file" }
+    }
+  }
+
+  // 2c. no strata-named provider anywhere: still use a config-file key when
+  // exactly one provider defines one (single-server setup)
+  if (Object.keys(cfgProviders).length === 1) {
+    const only = Object.values(cfgProviders)[0]
+    if (only?.apiKey) {
+      return {
+        endpoint: { baseUrl: FALLBACK_BASE_URL, apiKey: only.apiKey },
+        source: "config-file-key",
+      }
+    }
   }
 
   // 3. localhost fallback
@@ -196,23 +229,162 @@ function optKey(options: Record<string, any> | undefined): string | undefined {
 }
 
 // ---------------------------------------------------------------------------
+// Config-file fallback
+// ---------------------------------------------------------------------------
+
+/** A provider's option record, as written in opencode.json(c). */
+type ProviderOptions = { baseURL?: string; apiKey?: string }
+
+/**
+ * Read the user's OpenCode config straight from disk and return every
+ * provider record's options. The plugin context does not always expose the
+ * key (or lists providers without options), so this rescues the Bearer key
+ * when the runtime cannot supply it.
+ */
+function providersFromConfigFile(): Record<string, ProviderOptions> {
+  const out: Record<string, ProviderOptions> = {}
+  const home = homedir?.() ?? ""
+  if (!home) return out
+  for (const rel of [".config/opencode/opencode.jsonc", ".config/opencode/opencode.json", ".opencode/opencode.jsonc", ".opencode/opencode.json"]) {
+    const p = `${home}/${rel}`
+    try {
+      const text = readFileSync(p, "utf8")
+      // strip line comments and trailing commas so jsonc parses as JSON
+      const cleaned = text
+        .replace(/^\s*\/\/.*$/gm, "")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/,(\s*[}\]])/g, "$1")
+      const parsed = JSON.parse(cleaned)
+      const providers = parsed?.provider ?? {}
+      for (const [id, rec] of Object.entries<any>(providers)) {
+        const o = rec?.options
+        if (o && typeof o === "object") out[id] = { baseURL: o.baseURL, apiKey: o.apiKey }
+      }
+      if (Object.keys(out).length > 0) break
+    } catch {
+      // file absent or unparseable; try the next path
+    }
+  }
+  return out
+}
+
+// ---------------------------------------------------------------------------
 // API probing
 // ---------------------------------------------------------------------------
 
-async function getJson(url: string, apiKey: string | undefined, timeoutMs: number, signal?: AbortSignal) {
+/** masked key identity for logs; never the key itself */
+function keyTag(apiKey: string | undefined): string {
+  if (!apiKey) return "none"
+  return `len=${apiKey.length} ..${apiKey.slice(-4)}`
+}
+
+function debugLine(msg: string): void {
+  try {
+    appendFileSync(DEBUG_FILE, `${new Date().toISOString()} ${msg}\n`)
+  } catch {}
+}
+
+type RawResponse = { status: number; headers: Record<string, string>; body: string }
+
+/** one-line reason for a failed HTTP exchange, safe for the sidebar */
+function httpFailText(url: string, res: RawResponse, via: string, auth: string): string {
+  let path = url
+  try {
+    path = new URL(url).pathname
+  } catch {}
+  const bits: string[] = []
+  for (const h of ["www-authenticate", "server", "content-type"]) {
+    if (res.headers[h] != null) bits.push(`${h}=${res.headers[h]}`)
+  }
+  return `HTTP ${res.status} on ${path} via ${via} auth=${auth} ${bits.join(" ")}`
+}
+
+/** transport choice, resolved on the first request */
+let transportReady: "unknown" | "node" | "fetch" = "unknown"
+
+/**
+ * Raw GET over node:http(s). Deliberately avoids the global fetch object:
+ * the host runtime may patch or wrap it, and its key header handling can
+ * differ from the first request (the observed first-ok-then-401 pattern).
+ * Each request uses a fresh connection (keep-alive off). */
+async function rawGet(url: string, apiKey: string | undefined, timeoutMs: number): Promise<RawResponse> {
+  const u = new URL(url)
+  const isHttps = u.protocol === "https:"
+  const mod: any = await import(isHttps ? "node:https" : "node:http")
+  return new Promise<RawResponse>((resolve, reject) => {
+    const req = mod.get(
+      {
+        hostname: u.hostname,
+        port: u.port || (isHttps ? 443 : 80),
+        path: `${u.pathname}${u.search}`,
+        headers: {
+          accept: "application/json",
+          ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+        },
+        agent: new mod.Agent({ keepAlive: false }),
+        timeout: timeoutMs,
+      },
+      (res: any) => {
+        const chunks: Buffer[] = []
+        res.on("data", (c: Buffer) => chunks.push(c))
+        res.on("end", () => {
+          const headers: Record<string, string> = {}
+          for (const [k, v] of Object.entries(res.headers ?? {})) {
+            headers[k] = Array.isArray(v) ? v.join(", ") : String(v)
+          }
+          resolve({
+            status: res.statusCode ?? 0,
+            headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          })
+        })
+      },
+    )
+    req.on("timeout", () => req.destroy(new Error(`timeout after ${timeoutMs}ms`)))
+    req.on("error", reject)
+  })
+}
+
+/** plain global-fetch GET (fallback when node:http is not available) */
+async function fetchGet(url: string, apiKey: string | undefined, timeoutMs: number): Promise<RawResponse> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
-  const onOuterAbort = () => controller.abort()
-  signal?.addEventListener("abort", onOuterAbort)
   try {
-    const headers: Record<string, string> = { "content-type": "application/json" }
+    const headers: Record<string, string> = { accept: "application/json" }
     if (apiKey) headers.authorization = `Bearer ${apiKey}`
     const res = await fetch(url, { headers, signal: controller.signal })
-    if (!res.ok) throw new Error(`HTTP ${res.status} on ${url}`)
-    return (await res.json()) as any
+    const flat: Record<string, string> = {}
+    res.headers.forEach((v, k) => {
+      flat[k] = v
+    })
+    return { status: res.status, headers: flat, body: await res.text() }
   } finally {
     clearTimeout(timer)
-    signal?.removeEventListener("abort", onOuterAbort)
+  }
+}
+
+async function getJson(url: string, apiKey: string | undefined, timeoutMs: number) {
+  if (transportReady === "unknown") {
+    try {
+      await import("node:http")
+      transportReady = "node"
+    } catch {
+      transportReady = "fetch"
+    }
+  }
+  const res =
+    transportReady === "node"
+      ? await rawGet(url, apiKey, timeoutMs)
+      : await fetchGet(url, apiKey, timeoutMs)
+  if (res.status >= 400) {
+    const via = transportReady === "node" ? "node-http" : "fetch"
+    const auth = apiKey ? `key len=${apiKey.length}` : "no key"
+    throw new Error(httpFailText(url, res, via, auth))
+  }
+  try {
+    return JSON.parse(res.body) as any
+  } catch {
+    throw new Error(`bad JSON from ${url}: ${res.body.slice(0, 120)}`)
   }
 }
 
@@ -278,6 +450,7 @@ export function createPoller(
     inFlight = true
     try {
       const metrics = (await getJson(url, endpoint.apiKey, timeoutMs)) as Metrics
+      if (failures > 0) debugLine(`poll recovered after ${failures} failures`)
       failures = 0
       lastError = undefined
       setState(() => {
@@ -287,9 +460,7 @@ export function createPoller(
     } catch (err) {
       failures += 1
       lastError = err instanceof Error ? err.message : String(err)
-      console.log(
-        `[strata.metrics] poll failed (${failures}): ${err && typeof err === "object" && "name" in err ? (err as any).name : "Error"}: ${lastError}`,
-      )
+      debugLine(`poll failed (${failures}): ${lastError} key=${keyTag(endpoint.apiKey)}`)
       setState(() => {
         state.snapshot = {
           ...state.snapshot,
@@ -515,9 +686,9 @@ export default Plugin.define({
 
     // -- poller -------------------------------------------------------------
     // log the resolved endpoint and auth mode, never the key itself
-    console.log(
-      `[strata.metrics] polling ${endpoint.baseUrl} (source=${source}, auth=${endpoint.apiKey ? `bearer len=${Math.max(0, String(endpoint.apiKey).length)}` : "none"})`,
-    )
+    const setupLine = `[strata.metrics] setup: polling ${endpoint.baseUrl} (source=${source}, auth=${keyTag(endpoint.apiKey)})`
+    debugLine(setupLine)
+    console.log(setupLine)
     disposePoller = startPoller(endpoint, {
       onUpdate: (state: PollState) => {
         setValue(state)
