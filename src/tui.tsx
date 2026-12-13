@@ -994,6 +994,11 @@ export default Plugin.define({
         try {
           return renderBlock(context, getValue, { options, ss })
         } catch (err) {
+          // console lines never reach the OpenCode log; put the stack where
+          // the diagnostics file lives
+          debugLine(
+            `render failed: ${err instanceof Error ? `${err.name}: ${err.message}\n${err.stack ?? ""}` : String(err)}`,
+          )
           console.log("[strata.metrics] render failed", err)
           return (
             <box>
@@ -1083,7 +1088,7 @@ function renderBlock(
           },
           { label: "err", value: (state!.snapshot.error ?? "unreachable").slice(0, width - 8) },
         ]
-      : buildRows(state, contextTokens, maxCtx, ss)
+      : buildRows(state, contextTokens, maxCtx, opts.ss)
 
   if (stale && rows.length > 0) {
     const first = rows[0]
