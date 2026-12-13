@@ -636,7 +636,7 @@ function toRGB(c: any): { r: number; g: number; b: number; one: boolean } | null
 /** Blend a color toward another (default a neutral gray) by `amount` (0-1).
  * Always a "#rrggbb" string: the runtime's fg parser rejects blends made
  * of plain RGBA objects built here, and a string is the safest shape. */
-function dimColor(color: any, toward: any, amount = 0.35): any {
+function dimColor(color: any, toward: any, amount = 0.7): any {
   const c = toRGB(color)
   if (!c) return toRGB(toward) ? toward : undefined
   const m = toRGB(toward) ?? (c.one ? { r: 0.45, g: 0.45, b: 0.45, one: true } : { r: 115, g: 115, b: 115, one: false })
@@ -958,7 +958,7 @@ function renderBlock(
 
   // box + padding
   const labelWidth = Math.max(...rows.map((r) => r.label.length), 8)
-  // normal values are dimmed toward the muted color; warn/crit keep full color
+  // values sit most of the way to the muted color; warn/crit keep full color
   const baseColor = dimColor(colors.text, colors.muted) ?? colors.muted
   const lines = rows.map((row) => {
     const color = rowColor(row, colors) ?? baseColor
