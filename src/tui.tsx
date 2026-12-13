@@ -602,8 +602,8 @@ function themeColors(context: any) {
   return {
     text: resolve("text"),
     muted: resolve("textMuted"),
-    /** labels sit between muted and background */
-    label: dimColor(resolve("textMuted"), resolve("background"), 0.4),
+    /** labels sit slightly past muted, toward the background */
+    label: dimColor(resolve("textMuted"), resolve("background"), 0.25),
     warning: resolve("warning"),
     error: resolve("error"),
     background: resolve("background"),
