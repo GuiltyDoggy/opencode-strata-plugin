@@ -19,9 +19,11 @@
  *   3. http://127.0.0.1:8080 with no authentication
  */
 import { Plugin } from "@opencode/plugin/tui"
-import { TextAttributes } from "@opencode/plugin/tui"
 import { appendFileSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
+
+/** The TUI runtime's TextAttributes.BOLD (its shim hides the enum). */
+const BOLD = 1
 
 // ---------------------------------------------------------------------------
 // Types
@@ -893,7 +895,7 @@ function renderBlock(
   const title = opts.options.title ?? "Strata"
   return (
     <box flexDirection="column">
-      <text {...fgProps(colors.text)} attributes={TextAttributes.BOLD}>
+      <text {...fgProps(colors.text)} attributes={BOLD}>
         {title}
       </text>
       {lines}
