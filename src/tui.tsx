@@ -8,6 +8,7 @@
  *   - context usage   (tokens of the active session vs the model context window)
  *   - decode speed    (tok/s, from metrics.live.tok_s while generating)
  *   - prefill speed    (tok/s, from metrics.live.prefill_tok_s_mean while reading)
+ *   - prompt reuse     (share of the prompt from KV cache, live or lifetime)
  *   - VRAM            (gpu_mem_used / gpu_mem_total, plus util/temp/power)
  *   - RAM             (ram_used / ram_total)
  *
@@ -37,6 +38,8 @@ type Metrics = {
     tok_s?: number | null
     tok_s_mean?: number | null
     prefill_tok_s_mean?: number | null
+    reused?: number | null
+    prompt_total?: number | null
   }
   hardware?: {
     gpu_util?: number | null
@@ -52,6 +55,7 @@ type Metrics = {
   totals?: {
     requests?: number
     prompt_tokens?: number
+    reused?: number
     output_tokens?: number
   }
   time?: number
@@ -642,6 +646,25 @@ function buildRows(state: PollState | undefined, contextTokens: number | null, c
     label: "prefill",
     value: prefillText,
     note: reading ? "live" : prefillText !== "-" ? "mean" : undefined,
+  })
+
+  // ---- reuse ----
+  // share of the prompt served from KV cache: the live ratio for the
+  // current request, else the lifetime ratio from totals
+  const liveRatio =
+    live?.reused != null && live?.prompt_total != null && live.prompt_total > 0
+      ? live.reused / live.prompt_total
+      : null
+  const lifetimeRatio =
+    metrics?.totals?.reused != null &&
+    metrics.totals.prompt_tokens != null &&
+    metrics.totals.prompt_tokens > 0
+      ? metrics.totals.reused / metrics.totals.prompt_tokens
+      : null
+  rows.push({
+    label: "reuse",
+    value: clampPercent(liveRatio ?? lifetimeRatio) ?? "-",
+    note: liveRatio != null ? "live" : lifetimeRatio != null ? "lifetime" : undefined,
   })
 
   // ---- VRAM ----
