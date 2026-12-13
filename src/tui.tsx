@@ -769,7 +769,7 @@ async function querySlotTokens(endpoint: Endpoint | DiscoveryResult, ss: SlotSta
     const msg = err instanceof Error ? err.message : String(err)
     if (/HTTP 404/.test(msg)) {
       ss.slotsSupported = false
-      debugLine("slot read: no /slots records (404); context bar disabled")
+      debugLine("slot read: no /slots records (404); slot fallback disabled")
     } else if (msg !== ss.lastSlotError) {
       // surface non-404 failures once per distinct error instead of staying
       // silent: a persistent 401/500 would otherwise degrade the bar quietly
