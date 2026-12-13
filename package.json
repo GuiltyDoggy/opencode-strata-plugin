@@ -1,0 +1,19 @@
+{
+  "name": "opencode-strata-metrics",
+  "version": "0.1.0",
+  "description": "OpenCode plugin that shows live Strata (llama.cpp-derived) metrics: context usage, VRAM, RAM, decode and prefill tok/s",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.tsx"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "llama.cpp",
+    "strata",
+    "metrics",
+    "tui"
+  ]
+}
