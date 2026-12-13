@@ -612,6 +612,42 @@ function fgProps(color: any): Record<string, any> {
   return color != null ? { fg: color } : {}
 }
 
+/** Parse a theme color ("#rgb", "#rrggbb", "#rrggbbaa", or an RGBA record). */
+function toRGB(c: any): { r: number; g: number; b: number; one: boolean } | null {
+  if (typeof c === "string") {
+    const m = c.trim().match(/^#?([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i)
+    if (!m) return null
+    let hex = m[1]
+    if (hex.length === 3) hex = [...hex].map((ch) => ch + ch).join("")
+    return {
+      r: parseInt(hex.slice(0, 2), 16),
+      g: parseInt(hex.slice(2, 4), 16),
+      b: parseInt(hex.slice(4, 6), 16),
+      one: false,
+    }
+  }
+  if (c && typeof c === "object") {
+    if (typeof c.r !== "number" || typeof c.g !== "number" || typeof c.b !== "number") return null
+    return { r: c.r, g: c.g, b: c.b, one: c.r <= 1 && c.g <= 1 && c.b <= 1 }
+  }
+  return null
+}
+
+/** Blend a color toward another (default a neutral gray) by `amount` (0-1). */
+function dimColor(color: any, toward: any, amount = 0.35): any {
+  const c = toRGB(color)
+  if (!c) return toward ?? color
+  const m = toRGB(toward) ?? (c.one ? { r: 0.45, g: 0.45, b: 0.45, one: true } : { r: 115, g: 115, b: 115, one: false })
+  const mix = (a: number, b: number) => a + (b - a) * amount
+  const r = mix(c.r, m.r)
+  const g = mix(c.g, m.g)
+  const b = mix(c.b, m.b)
+  const out = c.one
+    ? { r, g, b, a: color?.a ?? 1 }
+    : { r: Math.round(r), g: Math.round(g), b: Math.round(b), a: color?.a ?? 255 }
+  return out
+}
+
 function buildRows(state: PollState | undefined, contextTokens: number | null, contextMax: number | null): Row[] {
   const rows: Row[] = []
   const snap = state?.snapshot
@@ -921,8 +957,10 @@ function renderBlock(
 
   // box + padding
   const labelWidth = Math.max(...rows.map((r) => r.label.length), 8)
+  // normal values are dimmed toward the muted color; warn/crit keep full color
+  const baseColor = dimColor(colors.text, colors.muted)
   const lines = rows.map((row) => {
-    const color = rowColor(row, colors) ?? colors.text
+    const color = rowColor(row, colors) ?? baseColor
     const label = row.label.padEnd(labelWidth)
     const value = String(row.value).slice(0, Math.max(0, width - labelWidth))
     return (
