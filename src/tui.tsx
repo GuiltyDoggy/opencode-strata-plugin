@@ -529,6 +529,9 @@ let keptMeans: { decode: number | null; prefill: number | null } = {
   prefill: null,
 }
 
+/** the one-shot theme probe writes once, on the first render */
+let renderProbeDone = false
+
 /**
  * The context size for the bar: a busy slot's prompt size when a slot is
  * active, otherwise the slot's own record. A llama.cpp slot keeps the last
@@ -935,6 +938,13 @@ function renderBlock(
       ? Date.now() - state.snapshot.at < POLL_BACKOFF_MS
       : false
   const colors = themeColors(context)
+  // one-shot probe of the theme tokens this render receives
+  if (!renderProbeDone) {
+    renderProbeDone = true
+    debugLine(
+      `theme probe: text=${JSON.stringify(colors.text)} muted=${JSON.stringify(colors.muted)} label=${JSON.stringify(colors.label)} bg=${JSON.stringify(colors.background)}`,
+    )
+  }
 
   // the used tokens come from the engine's slot record, not from OpenCode
   // message history; the window size comes from the snapshot
