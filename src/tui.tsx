@@ -602,8 +602,12 @@ function themeColors(context: any) {
   return {
     text: resolve("text"),
     muted: resolve("textMuted"),
-    /** labels sit slightly past muted, toward the background */
-    label: dimColor(resolve("textMuted"), resolve("background"), 0.25),
+    /** labels: slightly past muted, toward the background; plain muted when
+     * either color is unusable (a bad fg renders near-black in the runtime) */
+    label:
+      toRGB(resolve("textMuted")) && toRGB(resolve("background"))
+        ? dimColor(resolve("textMuted"), resolve("background"), 0.25)
+        : cur?.textMuted ?? cur?.text?.current,
     warning: resolve("warning"),
     error: resolve("error"),
     background: resolve("background"),
