@@ -514,8 +514,9 @@ export default Plugin.define({
     }
 
     // -- poller -------------------------------------------------------------
+    // log the resolved endpoint and auth mode, never the key itself
     console.log(
-      `[strata.metrics] polling ${endpoint.baseUrl} (source=${source}, auth=${endpoint.apiKey ? "bearer" : "none"})`,
+      `[strata.metrics] polling ${endpoint.baseUrl} (source=${source}, auth=${endpoint.apiKey ? `bearer len=${Math.max(0, String(endpoint.apiKey).length)}` : "none"})`,
     )
     disposePoller = startPoller(endpoint, {
       onUpdate: (state: PollState) => {
