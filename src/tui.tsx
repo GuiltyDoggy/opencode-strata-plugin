@@ -612,6 +612,8 @@ export type SlotState = {
   slotsSupported: boolean
   /** rolling-window means, kept after the live fields null out at idle */
   keptMeans: { decode: number | null; prefill: number | null }
+  /** last non-404 /slots failure message, for deduped diagnostics */
+  lastSlotError?: string
 }
 
 export const newSlotState = (): SlotState => ({
@@ -653,6 +655,7 @@ async function querySlotTokens(endpoint: Endpoint | DiscoveryResult, ss: SlotSta
   if (!base) return
   try {
     const list = await getJson(`${base}/slots`, ep.apiKey, 2_000)
+    ss.lastSlotError = undefined
     const used = slotTokensFrom(list)
     if (used == null) return
     if (ss.currentSlot == null || ss.currentSlot.tokens !== used) {
@@ -664,6 +667,11 @@ async function querySlotTokens(endpoint: Endpoint | DiscoveryResult, ss: SlotSta
     if (/HTTP 404/.test(msg)) {
       ss.slotsSupported = false
       debugLine("slot read: no /slots records (404); context bar disabled")
+    } else if (msg !== ss.lastSlotError) {
+      // surface non-404 failures once per distinct error instead of staying
+      // silent: a persistent 401/500 would otherwise degrade the bar quietly
+      ss.lastSlotError = msg
+      debugLine(`slot read failed: ${msg}`)
     }
   }
 }
