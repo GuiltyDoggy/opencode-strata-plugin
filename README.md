@@ -2,7 +2,7 @@
 
 An OpenCode v2 TUI plugin. The plugin polls a local Strata inference server and shows live metrics in the sidebar:
 
-- context: prompt tokens in use vs the model context window, with a bar
+- context: tokens in use (prompt plus the answer so far) vs the model context window, with a bar
 - decode: output tok/s; the live rate while generating, else the rolling mean
 - prefill: prompt-processing tok/s; the rolling mean stays on at idle
 - reuse: share of the prompt served from KV cache; live or lifetime
@@ -62,7 +62,7 @@ Set options in `~/.config/opencode/opencode.jsonc`:
 
 The default slot is `sidebar.content`. `slot: "footer"` renders into `prompt.footer`. `title` names the block (default "Strata"). `fallback` defaults to enabled; set `"fallback": false` to skip the `http://127.0.0.1:8080` fallback when no provider or option resolves. The sidebar shows only above 120 terminal columns.
 
-Requests go over `node:http` with one Bearer key; a global `fetch` fallback covers a host without `node:http`. Every read carries a 5 s timeout, an 8 MB response cap, and fails loudly on a non-2xx status (a redirect is an error, never a parse).
+Requests go over `node:http` with one Bearer key; a global `fetch` fallback covers a host without `node:http`. Every read carries a timeout (5 s for the `/metrics` poll, 2 s for the `/slots` fallback), an 8 MB response cap, and fails loudly on a non-2xx status (a redirect is an error, never a parse).
 
 ## Metrics source
 
