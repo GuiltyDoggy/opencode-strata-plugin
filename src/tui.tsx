@@ -45,6 +45,8 @@ type Metrics = {
     drafting?: string
     /** live MTP acceptance rate fields, if the copy carries them */
     spec?: string
+    /** engine generation; bumps on restart and invalidates cached prompts */
+    gen?: number
   }
   live?: {
     state?: "idle" | "reading" | "generating" | "unloaded" | string
@@ -54,7 +56,20 @@ type Metrics = {
     prefill_tok_s_mean?: number | null
     reused?: number | null
     prompt_total?: number | null
+    /** live request figures (null at idle): prompt size, tokens read so far,
+     * and generated tokens — the inputs of the monitor's context gauge */
+    prompt_tokens?: number | null
+    prompt_read?: number | null
+    generated?: number | null
   }
+  /** finished requests, newest first; [0] is the most recent */
+  requests?: Array<{
+    prompt_tokens?: number | null
+    output_tokens?: number | null
+    /** engine generation of the request; a mismatch against engine.gen
+     * means the cached prompt no longer describes the slot */
+    gen?: number | null
+  }>
   hardware?: {
     gpu_util?: number | null
     gpu_mem_used?: number | null
@@ -642,13 +657,56 @@ export function createPoller(
 }
 
 // ---------------------------------------------------------------------------
-// Strata engine slot state (context bar source)
+// Context figure from /metrics (context bar primary source)
+// ---------------------------------------------------------------------------
+
+/**
+ * Context used, computed the way the Strata monitor's gauge computes it
+ * (contextParts in its web app): while a request runs, its prompt plus what
+ * has been read and answered so far; at idle, the last finished request's
+ * prompt plus its answer — the full context the next request will carry.
+ * The monitor gauge and this function must agree, or the bar disagrees with
+ * the monitor it is meant to match.
+ *
+ * Returns null when the snapshot cannot answer (fields absent, no finished
+ * request yet, or the engine restarted since it — a restart drops the cached
+ * prompt, and the monitor applies the same generation check), in which case
+ * the caller falls back to the /slots record.
+ */
+function contextUsedFromMetrics(m: Metrics | undefined): number | null {
+  const live = m?.live
+  const state = live?.state
+  if (state === "reading" || state === "generating") {
+    const p = live?.prompt_tokens ?? 0
+    if (p <= 0) return null
+    // reused is the cache-resumed prefix; the rest of the prompt is being
+    // read (during prefill) or already read (during generation)
+    const cached = Math.min(live?.reused ?? 0, p)
+    const read =
+      state === "generating"
+        ? p - cached
+        : Math.min(Math.max(0, (live?.prompt_read ?? 0) - cached), p - cached)
+    const answer = state === "generating" ? Math.max(0, live?.generated ?? 0) : 0
+    return cached + read + answer
+  }
+  if (state === "idle") {
+    const last = m?.requests?.[0]
+    if (!last || last.prompt_tokens == null) return null
+    if (m?.engine?.gen != null && last.gen != null && last.gen !== m.engine.gen) return null
+    return last.prompt_tokens + (last.output_tokens ?? 0)
+  }
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// Strata engine slot state (context bar fallback source)
 // ---------------------------------------------------------------------------
 
 /** Per-instance state threaded into querySlotTokens and renderBlock.
  * These were module globals before; two loads would have shared them. */
 export type SlotState = {
-  /** the latest slot record shown in the context bar */
+  /** the latest context token count shown in the bar (from /metrics, or the
+   * /slots fallback when the metrics snapshot cannot answer) */
   currentSlot?: { tokens: number }
   /** false after the server answers /slots with 404 (no slot records) */
   slotsSupported: boolean
@@ -683,11 +741,12 @@ function slotTokensFrom(slots: unknown): number | null {
   return kept
 }
 /**
- * Read the current slot-record context size from the Strata engine.
- * This is the same record the Strata monitor UI shows. The read sends the
- * provider key when one exists; a 404 stops future reads (the server may
- * answer 404 without slot records). An idle slot still carries its last
- * prompt size, so the read keeps producing a value across idle time.
+ * Read the current slot-record context size from the Strata engine — the
+ * fallback for when the /metrics snapshot cannot answer (see
+ * contextUsedFromMetrics). The read sends the provider key when one exists;
+ * a 404 stops future reads (the server may answer 404 without slot records).
+ * An idle slot still carries its last prompt size, so the read keeps
+ * producing a value across idle time.
  */
 async function querySlotTokens(endpoint: Endpoint | DiscoveryResult, ss: SlotState): Promise<void> {
   if (!ss.slotsSupported) return
@@ -1031,10 +1090,15 @@ export default Plugin.define({
     debugLine(setupLine)
     console.log(setupLine)
 
-    // context comes from the engine's own slot state (the same record the
-    // Strata monitor UI shows); refreshed from the metrics poller and a slow
-    // backstop timer, with at most one /slots read per SLOT_MIN_INTERVAL_MS
-    // and a signal poke only when the token count changes
+    // context source: the Strata monitor's own gauge figure, computed from
+    // the 2 s /metrics poll (the live request's prompt plus what has been
+    // read and answered while a request runs; the last finished request's
+    // prompt plus answer at idle), so the bar matches the monitor with no
+    // second request. When the snapshot cannot answer (live fields absent,
+    // engine restarted, no finished request yet), fall back to the engine's
+    // /slots record, gated to one read per SLOT_MIN_INTERVAL_MS. A signal
+    // poke only fires when the token count changes.
+    let contextFromMetrics = false
     let slotInFlight = false
     let lastSlotTry = 0
     // null, not undefined: the first read (no slot yet) is also null, so the
@@ -1045,6 +1109,19 @@ export default Plugin.define({
       if (tokens === lastPoked) return
       lastPoked = tokens
       setValue(getValue())
+    }
+    /** adopt the monitor-faithful context figure when the snapshot can answer
+     * (see contextUsedFromMetrics); returns false when it cannot, leaving the
+     * /slots fallback in charge. Runs before setValue, so one notification
+     * carries both the metrics and the tokens. */
+    const applyContextFromMetrics = (state: PollState): boolean => {
+      const used = contextUsedFromMetrics(state.snapshot.metrics)
+      if (used == null || !Number.isFinite(used)) return false
+      if (ss.currentSlot?.tokens !== used) {
+        debugLine(`context tokens: ${used} (metrics from ${endpoint.baseUrl})`)
+        ss.currentSlot = { tokens: used }
+      }
+      return true
     }
     const pollTokens = async () => {
       if (slotInFlight) return
@@ -1062,14 +1139,17 @@ export default Plugin.define({
     }
     // backstop: the poller's onUpdate already pokes pollTokens on every poll,
     // so this only matters if that ever stops firing; the 4 s gate dominates
-    const tokenTimer = setInterval(() => void pollTokens(), 5_000)
+    const tokenTimer = setInterval(() => {
+      if (!contextFromMetrics) void pollTokens()
+    }, 5_000)
     stopFns.push(() => clearInterval(tokenTimer))
 
     disposePoller = startPoller(endpoint, {
       keptMeans: ss.keptMeans,
       onUpdate: (state: PollState) => {
+        contextFromMetrics = applyContextFromMetrics(state)
         setValue(state)
-        void pollTokens()
+        if (!contextFromMetrics) void pollTokens()
       },
     })
     stopFns.push(disposePoller)

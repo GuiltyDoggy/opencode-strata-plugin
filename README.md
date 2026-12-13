@@ -13,13 +13,13 @@ An OpenCode v2 TUI plugin. The plugin polls a local Strata inference server and 
 - ram: used vs total, with a bar
 - phase: engine state and queue length
 
-Strata is a llama.cpp-derived server with its own HTTP layer. The plugin reads `GET /metrics`. It reads `GET /slots` for the context bar. Basalt shares both surfaces.
+Strata is a llama.cpp-derived server with its own HTTP layer. The plugin reads `GET /metrics` for every row, the context bar included; it reads `GET /slots` only as a context fallback. Basalt shares both surfaces.
 
 ## Requirements
 
 - OpenCode v2.2 or newer (verified on v2.5.1)
 - Strata at a reachable base URL; the default is `http://127.0.0.1:8080`
-- `GET /slots` is optional. A 404 disables the context bar alone; other rows stay on.
+- `GET /slots` is an optional fallback. A 404 there disables only the fallback; the context bar stays on while `/metrics` carries the token fields.
 
 ## Install (local directory)
 
@@ -66,7 +66,7 @@ Requests go over `node:http` with one Bearer key; a global `fetch` fallback cove
 
 ## Metrics source
 
-One poll every 2 s; one request in flight; 5 s timeout; backoff to 10 s on errors. At a healthy rate the two reads together stay at about one request per second: `/metrics` every 2 s, `/slots` at most once per 4 s. `/metrics` fields map to rows:
+One poll every 2 s; one request in flight; 5 s timeout; backoff to 10 s on errors. At a healthy rate the plugin normally makes one `/metrics` request per 2 s; `/slots` is read only when the metrics snapshot cannot answer the context, at most once per 4 s. `/metrics` fields map to rows:
 
 - `live.state`, `live.queued` → phase row
 - `live.tok_s`, `live.tok_s_mean` → decode row; the last seen mean stays on at idle
@@ -79,12 +79,13 @@ One poll every 2 s; one request in flight; 5 s timeout; backoff to 10 s on error
 - `hardware.gpu_util`, `hardware.gpu_temp`, `hardware.gpu_power` → gpu row
 - `hardware.ram_used` / `hardware.ram_total` → ram bar
 - `engine.max_context` → context-window denominator
+- `live.prompt_tokens` / `live.reused` / `live.prompt_read` / `live.generated` and `requests[0].prompt_tokens` / `output_tokens` → context bar
 
 The moe and mtp rows stay hidden when the snapshot has no fitting fields. A missing metric shows `-`.
 
 ## Context bar
 
-The used count comes from `GET /slots` (`n_prompt_tokens`), not from OpenCode session data. The read runs at most once per 4 s, triggered by a metrics poll or a 5 s timer, with one read in flight. An idle slot keeps its last full prompt size, so the bar matches the Strata monitor across idle time. The row shows `12% 32.6k/262k`. The context bar turns yellow at 70% and red at 90%; the vram bar uses the same thresholds.
+The used count mirrors the Strata monitor's own gauge: while a request runs, its prompt plus what has been read and answered so far (the `live.*` fields); at idle, the last finished request's prompt plus its answer (`requests[0]`). It is computed from the same 2 s `/metrics` poll as everything else, so the bar tracks the monitor with no second request — including the answer tokens. A prompt-only source (such as `/slots`' `n_prompt_tokens`) reads a few thousand tokens below the monitor after each response, because it leaves the answer out. When the metrics snapshot cannot answer (no live token fields, no finished request yet, or the engine restarted since the last one), the plugin falls back to `GET /slots` (`n_prompt_tokens`), at most one read per 4 s, triggered by a metrics poll or a 5 s timer. The row shows `12% 32.6k/262k`. The context bar turns yellow at 70% and red at 90%; the vram bar uses the same thresholds.
 
 ## Colors
 
@@ -92,7 +93,7 @@ The plugin reads theme tokens on each render. The title uses the theme text colo
 
 ## Diagnostics
 
-`/tmp/strata-metrics-debug.log` records setup, poll failures with a masked key tag, context token changes, `/slots` failures (deduped to one line per distinct error), and render errors. A render error is logged in full once; repeats are logged only as a count. The file is created owner-only (`0600`) and rotates to a single `.1` generation at 1 MiB. The OpenCode log misses plugin console output, so start there.
+`/tmp/strata-metrics-debug.log` records setup, poll failures with a masked key tag, context token changes (with their source: metrics or slot), `/slots` failures (deduped to one line per distinct error), and render errors. A render error is logged in full once; repeats are logged only as a count. The file is created owner-only (`0600`) and rotates to a single `.1` generation at 1 MiB. The OpenCode log misses plugin console output, so start there.
 
 A poll failure does not clear the last read. The sidebar holds the previous data with a `stale Xs` note for the 10 s grace window, then switches to `n/a` with the failure count and the reason. Logs never contain the full key.
 
@@ -101,7 +102,7 @@ A poll failure does not clear the last read. The sidebar holds the previous data
 - No block: resize above 120 columns; check the debug log for a setup line; check the provider id for "strata".
 - `n/a`: the server stayed down past the 10 s grace window; the plugin backs off and recovers alone.
 - `stale Xs` on a row: the server blips; values resume on the next good poll.
-- No context bar: `GET /slots` answered 404; the bar stays off.
+- No context bar: neither the `/metrics` token fields nor `GET /slots` can answer; a `/slots` 404 alone only disables the fallback.
 - Wrong server: set the plugin option `server`.
 
 ## License
