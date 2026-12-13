@@ -792,7 +792,7 @@ function renderBlock(
   }
 
   // box + padding
-  const labelWidth = Math.max(...rows.map((r) => r.label.length), 6)
+  const labelWidth = Math.max(...rows.map((r) => r.label.length), 8)
   const lines = rows.map((row) => {
     const color = rowColor(row, colors) ?? colors.text
     const label = row.label.padEnd(labelWidth)
