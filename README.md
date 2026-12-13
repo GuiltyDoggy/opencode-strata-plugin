@@ -62,7 +62,7 @@ Set options in `~/.config/opencode/opencode.jsonc`:
 
 The default slot is `sidebar.content`. `slot: "footer"` renders into `prompt.footer`. `title` names the block (default "Strata"). The sidebar shows only above 120 terminal columns.
 
-Requests go over `node:http` with one Bearer key; a global `fetch` fallback covers a host without `node:http`. Logs show the key length and the last 4 characters only.
+Requests go over `node:http` with one Bearer key; a global `fetch` fallback covers a host without `node:http`. Every read carries a 5 s timeout, an 8 MB response cap, and fails loudly on a non-2xx status (a redirect is an error, never a parse).
 
 ## Metrics source
 
@@ -92,12 +92,15 @@ The plugin reads theme tokens on each render. The title uses the theme text colo
 
 ## Diagnostics
 
-`/tmp/strata-metrics-debug.log` records setup, poll failures with a masked key tag, and context token changes. The OpenCode log misses plugin console output, so start there. On failures the sidebar shows `n/a` with the failure count and the reason.
+`/tmp/strata-metrics-debug.log` records setup, poll failures with a masked key tag, context token changes, and render errors with a stack. The file rotates at 1 MiB. The OpenCode log misses plugin console output, so start there.
+
+A poll failure does not clear the last read. The sidebar holds the previous data with a `stale Xs` note for the 10 s grace window, then switches to `n/a` with the failure count and the reason. Logs never contain the full key.
 
 ## Troubleshooting
 
 - No block: resize above 120 columns; check the debug log for a setup line; check the provider id for "strata".
-- `n/a`: the server did not answer; the plugin backs off and recovers alone.
+- `n/a`: the server stayed down past the 10 s grace window; the plugin backs off and recovers alone.
+- `stale Xs` on a row: the server blips; values resume on the next good poll.
 - No context bar: `GET /slots` answered 404; the bar stays off.
 - Wrong server: set the plugin option `server`.
 
