@@ -474,19 +474,41 @@ async function rawGet(url: string, apiKey: string | undefined, timeoutMs: number
   })
 }
 
-/** plain global-fetch GET (fallback when node:http is not available) */
+/** plain global-fetch GET (fallback when node:http is not available);
+ * mirrors rawGet: redirects are errors, the body is capped */
 async function fetchGet(url: string, apiKey: string | undefined, timeoutMs: number): Promise<RawResponse> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     const headers: Record<string, string> = { accept: "application/json" }
     if (apiKey) headers.authorization = `Bearer ${apiKey}`
-    const res = await fetch(url, { headers, signal: controller.signal })
+    const res = await fetch(url, { headers, signal: controller.signal, redirect: "error" })
     const flat: Record<string, string> = {}
     res.headers.forEach((v, k) => {
       flat[k] = v
     })
-    return { status: res.status, headers: flat, body: await res.text() }
+    // stream the body with the same cap rawGet enforces; res.text() would
+    // buffer an unbounded response in memory
+    let body = ""
+    if (res.body) {
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let size = 0
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        size += value.byteLength
+        if (size > MAX_BODY_BYTES) {
+          await reader.cancel()
+          throw new Error(`body exceeds ${MAX_BODY_BYTES} bytes`)
+        }
+        body += decoder.decode(value, { stream: true })
+      }
+      body += decoder.decode()
+    } else {
+      body = await res.text()
+    }
+    return { status: res.status, headers: flat, body }
   } finally {
     clearTimeout(timer)
   }
@@ -505,9 +527,10 @@ async function getJson(url: string, apiKey: string | undefined, timeoutMs: numbe
     transportReady === "node"
       ? await rawGet(url, apiKey, timeoutMs)
       : await fetchGet(url, apiKey, timeoutMs)
-  // a 2xx-or-nothing gate: a 3xx (redirect page) is not JSON and a 1xx
-  // should never surface, so both report as the failure they are
-  if (res.status < 200 || res.status >= 400) {
+  // a 2xx-only gate: a 3xx (redirect page) is not JSON and a 1xx should never
+  // surface, so both report as the failure they are; the fetch path rejects
+  // redirects earlier via redirect:"error", so both transports agree
+  if (res.status < 200 || res.status >= 300) {
     const via = transportReady === "node" ? "node-http" : "fetch"
     const auth = apiKey ? `key len=${apiKey.length}` : "no key"
     throw new Error(httpFailText(url, res, via, auth))
