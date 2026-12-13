@@ -590,8 +590,12 @@ type Row = { label: string; value: string; ratio?: number; note?: string; warn?:
 /** Theme colors, tolerant of every known token shape:
  *  - v1 flat: theme.textMuted (hex string or RGBA object)
  *  - v2 nested: theme.text.base
- * Resolves to a color value or undefined. Renders omit an undefined fg
- * prop entirely: passing fg=undefined crashes opentui's color parser. */
+ *  - opentui runtime token: { buffer: { 0: r, 1: g, 2: b, 3: a } } bytes
+ * The current runtime exposes no usable textMuted token, so labels and
+ * values share one tone: text blended 0.4 toward the background (close to
+ * the theme's own muted constant for this palette). Every computed value
+ * is a hex string: plain RGBA objects built here crash opentui's fg
+ * parser, and renders omit the fg prop entirely when a color is unknown. */
 function themeColors(context: any) {
   const t = context?.theme
   const cur = t?.current ?? t
@@ -602,18 +606,20 @@ function themeColors(context: any) {
     if (typeof v === "object") return "base" in v ? (v as any).base : v
     return undefined
   }
+  const text = resolve("text")
+  const background = resolve("background")
+  const rawMuted = resolve("textMuted")
+  /** one shared tone: labels and values render the same color */
+  const muted =
+    (toRGB(rawMuted) ? dimColor(rawMuted, background, 0) : undefined) ??
+    (toRGB(text) && toRGB(background) ? dimColor(text, background, 0.4) : undefined)
   return {
-    text: resolve("text"),
-    muted: resolve("textMuted"),
-    /** labels: slightly past muted, toward the background; plain muted when
-     * either color is unusable (a bad fg renders near-black in the runtime) */
-    label:
-      toRGB(resolve("textMuted")) && toRGB(resolve("background"))
-        ? dimColor(resolve("textMuted"), resolve("background"), 0.25)
-        : cur?.textMuted ?? cur?.text?.current,
+    text,
+    muted,
+    label: muted,
     warning: resolve("warning"),
     error: resolve("error"),
-    background: resolve("background"),
+    background,
   }
 }
 
@@ -622,7 +628,8 @@ function fgProps(color: any): Record<string, any> {
   return color != null ? { fg: color } : {}
 }
 
-/** Parse a theme color ("#rgb", "#rrggbb", "#rrggbbaa", or an RGBA record). */
+/** Parse a theme color ("#rgb", "#rrggbb", "#rrggbbaa", an RGBA record, or
+ *  an opentui runtime token { buffer: { 0: r, 1: g, 2: b, 3: a } }). */
 function toRGB(c: any): { r: number; g: number; b: number; one: boolean } | null {
   if (typeof c === "string") {
     const m = c.trim().match(/^#?([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i)
@@ -637,6 +644,16 @@ function toRGB(c: any): { r: number; g: number; b: number; one: boolean } | null
     }
   }
   if (c && typeof c === "object") {
+    // opentui runtime token: { buffer: { 0: r, 1: g, 2: b, 3: a } } bytes
+    const buf = c.buffer
+    if (buf && typeof buf === "object") {
+      const r = buf[0]
+      const g = buf[1]
+      const b = buf[2]
+      if (typeof r === "number" && typeof g === "number" && typeof b === "number") {
+        return { r, g, b, one: false }
+      }
+    }
     if (typeof c.r !== "number" || typeof c.g !== "number" || typeof c.b !== "number") return null
     return { r: c.r, g: c.g, b: c.b, one: c.r <= 1 && c.g <= 1 && c.b <= 1 }
   }
@@ -941,8 +958,20 @@ function renderBlock(
   // one-shot probe of the theme tokens this render receives
   if (!renderProbeDone) {
     renderProbeDone = true
+    const asHex = (c: any) => {
+      const p = toRGB(c)
+      if (!p) return "n/a"
+      const h = (v: number) =>
+        Math.round(Math.max(0, Math.min(255, p.one ? v * 255 : v))).toString(16).padStart(2, "0")
+      return `#${h(p.r)}${h(p.g)}${h(p.b)}`
+    }
+    const t = context?.theme
+    const cur = t?.current ?? t
+    const candidates = Object.keys(cur ?? {})
+      .filter((k) => /muted|dim|secondary|subtle|faint|accent/i.test(k))
+      .join("|")
     debugLine(
-      `theme probe: text=${JSON.stringify(colors.text)} muted=${JSON.stringify(colors.muted)} label=${JSON.stringify(colors.label)} bg=${JSON.stringify(colors.background)}`,
+      `theme probe: text=${asHex(colors.text)} muted=${asHex(colors.muted)} label=${asHex(colors.label)} bg=${asHex(colors.background)} muteish=${candidates}`,
     )
   }
 
@@ -976,8 +1005,8 @@ function renderBlock(
   // box + padding
   const labelWidth = Math.max(...rows.map((r) => r.label.length), 8)
   // labels are quieter than values; warn/crit rows keep full color
-  const labelColor = colors.label ?? colors.muted
-  const baseColor = dimColor(colors.text, colors.muted) ?? colors.muted
+  const labelColor = colors.label ?? colors.muted ?? colors.text
+  const baseColor = colors.muted ?? colors.text
   const lines = rows.map((row) => {
     const color = rowColor(row, colors) ?? baseColor
     const label = row.label.padEnd(labelWidth)
