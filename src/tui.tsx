@@ -353,17 +353,32 @@ export function sessionContextTokens(state: any, sessionID: string | undefined):
 
 type Row = { label: string; value: string; ratio?: number; note?: string; warn?: boolean; crit?: boolean }
 
-/** Theme colors, tolerant of both {text} and {current:{text}} API shapes.
- * Values may be RGBA objects from opentui; `<text fg>` accepts them. */
+/** Theme colors, tolerant of every known token shape:
+ *  - v1 flat: theme.textMuted (hex string or RGBA object)
+ *  - v2 nested: theme.text.base
+ * Resolves to a color value or undefined. Renders omit an undefined fg
+ * prop entirely: passing fg=undefined crashes opentui's color parser. */
 function themeColors(context: any) {
   const t = context?.theme
-  const pick = (name: string): any => t?.[name] ?? t?.current?.[name]
-  return {
-    text: pick("text"),
-    muted: pick("textMuted"),
-    warning: pick("warning"),
-    error: pick("error"),
+  const cur = t?.current ?? t
+  const resolve = (name: string): any => {
+    const v = cur?.[name]
+    if (v == null) return undefined
+    if (typeof v === "string") return v
+    if (typeof v === "object") return "base" in v ? (v as any).base : v
+    return undefined
   }
+  return {
+    text: resolve("text"),
+    muted: resolve("textMuted"),
+    warning: resolve("warning"),
+    error: resolve("error"),
+  }
+}
+
+/** fg props only when a color exists; an omitted prop keeps the default. */
+function fgProps(color: any): Record<string, any> {
+  return color != null ? { fg: color } : {}
 }
 
 function buildRows(state: PollState | undefined, contextTokens: number | null, contextMax: number | null): Row[] {
@@ -471,27 +486,24 @@ export default Plugin.define({
     }
 
     // -- reactive snapshot -------------------------------------------------
-    // Solid signals, injected by the opencode runtime; fall back to an eager
-    // rerender with a tiny signal shim if solid is unavailable.
+    // Solid signals give live updates when the host re-invokes the render
+    // inside a reactive scope; a plain value is the fallback so the plugin
+    // still loads in a runtime without a resolvable solid-js.
     let setValue: (state: PollState | undefined) => void
     let getValue: () => PollState | undefined
-    if (context.solid?.createSignal) {
-      const [value, set] = context.solid.createSignal<PollState | undefined>(undefined)
+    try {
+      const solid = await import("solid-js")
+      const [value, set] = solid.createSignal<PollState | undefined>(undefined)
       setValue = set
-      getValue = value as () => PollState | undefined
-    } else {
-      // plain manual listeners (used by the imperative rerender path)
-      let value: PollState | undefined
+      getValue = value
+    } catch {
       const listeners = new Set<() => void>()
+      let value: PollState | undefined
       setValue = (v) => {
         value = v
         for (const fn of listeners) fn()
       }
       getValue = () => value
-      ;(context as any).__strataSubscribe = (fn: () => void) => {
-        listeners.add(fn)
-        return () => listeners.delete(fn)
-      }
     }
 
     // -- poller -------------------------------------------------------------
@@ -506,7 +518,18 @@ export default Plugin.define({
     const slotKey = options.slot === "footer" ? "prompt.footer" : "sidebar.content"
     const stopSlot = context.ui.slot({
       append: slotKey,
-      render: () => renderBlock(context, getValue, { options }),
+      render: () => {
+        try {
+          return renderBlock(context, getValue, { options })
+        } catch (err) {
+          console.log("[strata.metrics] render failed", err)
+          return (
+            <box>
+              <text>strata.metrics render error</text>
+            </box>
+          )
+        }
+      },
     }) as unknown as () => void
     stopFns.push(stopSlot)
 
@@ -566,8 +589,8 @@ function renderBlock(
     const value = String(row.value).slice(0, Math.max(0, width - labelWidth))
     return (
       <box flexDirection="row" width={width}>
-        <text fg={colors.muted}>{label}</text>
-        <text fg={color}>{value}</text>
+        <text {...fgProps(colors.muted)}>{label}</text>
+        <text {...fgProps(color)}>{value}</text>
       </box>
     )
   })
@@ -575,7 +598,7 @@ function renderBlock(
   const title = opts.options.title ?? "Strata"
   return (
     <box flexDirection="column">
-      <text fg={colors.muted}>{title}</text>
+      <text {...fgProps(colors.muted)}>{title}</text>
       {lines}
     </box>
   )
