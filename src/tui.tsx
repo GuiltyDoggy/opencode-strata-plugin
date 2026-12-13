@@ -502,7 +502,7 @@ export function sessionContextTokens(state: any, sessionID: string | undefined):
     const messages =
       (state?.session?.messages?.(sessionID) as readonly any[] | undefined) ??
       (state?.session?.message?.list?.(sessionID) as readonly any[] | undefined)
-    if (!messages || messages.length === 0) return null
+    if (!messages || !Array.isArray(messages) || messages.length === 0) return null
     // Prefer the token usage OpenCode reports per message; the largest value
     // seen is the largest context the conversation has reached.
     let best: number | null = null
@@ -522,6 +522,93 @@ export function sessionContextTokens(state: any, sessionID: string | undefined):
   } catch {
     return null
   }
+}
+
+// ---------------------------------------------------------------------------
+// Local query API fallback
+// ---------------------------------------------------------------------------
+
+/** The background service record: url and basic-auth password. */
+type ServiceInfo = { url: string; password?: string }
+
+let cachedService: ServiceInfo | null | undefined
+let cachedToken: { id: string; tokens: number | null; at: number } | undefined
+
+function serviceInfo(): ServiceInfo | null {
+  if (cachedService !== undefined) return cachedService
+  cachedService = null
+  try {
+    const home = homedir?.() ?? ""
+    const raw = readFileSync(`${home}/.local/state/opencode/service.json`, "utf8")
+    const j = JSON.parse(raw)
+    if (typeof j?.url === "string" && j.url) {
+      cachedService = { url: j.url.replace(/\/+$/, ""), password: j.password }
+    }
+  } catch {}
+  return cachedService
+}
+
+/** GET with basic auth (opencode:<password>), tolerant of failures. */
+async function serviceGet(path: string, timeoutMs = 3_000): Promise<any | undefined> {
+  const svc = serviceInfo()
+  if (!svc) return undefined
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const headers: Record<string, string> = { accept: "application/json" }
+    if (svc.password) {
+      headers.authorization =
+        `Basic ${Buffer.from(`opencode:${svc.password}`).toString("base64")}`
+    }
+    const res = await fetch(`${svc.url}${path}`, { headers, signal: controller.signal })
+    if (!res.ok) return undefined
+    return await res.json()
+  } catch {
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Current session id + best token count, from the local service API.
+ * The plugin context does not reliably expose the session record in v2.5,
+ * so the sidebar's context bar reads the same records the session API does.
+ * Results are cached for 2 s to stay cheap when the TUI renders often.
+ */
+export async function querySessionTokens(): Promise<{
+  id: string | undefined
+  tokens: number | null
+} | null> {
+  const svc = serviceInfo()
+  if (!svc) return null
+  const sessions = await serviceGet("/api/session")
+  const list: any[] = Array.isArray(sessions?.data) ? sessions.data : Array.isArray(sessions) ? sessions : []
+  if (list.length === 0) return null
+  // pick the most recently updated session
+  const latest = [...list].sort(
+    (a, b) => Number(b?.time?.updated ?? 0) - Number(a?.time?.updated ?? 0),
+  )[0]
+  if (!latest?.id) return null
+  if (cachedToken && cachedToken.id === latest.id && Date.now() - cachedToken.at < 2_000) {
+    return { id: latest.id, tokens: cachedToken.tokens }
+  }
+  const messages = await serviceGet(`/api/session/${latest.id}/message`)
+  const mlist: any[] = Array.isArray(messages?.data) ? messages.data : Array.isArray(messages) ? messages : []
+  // the largest (input + output) seen is the largest context the
+  // conversation has reached (input holds the full prompt + cache read)
+  let best: number | null = null
+  for (const m of mlist) {
+    const info = m?.info ?? m
+    const usage = info?.tokens ?? null
+    const sum =
+      usage?.input != null
+        ? (usage.input ?? 0) + (usage.output ?? 0) + (usage.cache?.read ?? 0)
+        : undefined
+    if (typeof sum === "number" && Number.isFinite(sum) && (best == null || sum > best)) best = sum
+  }
+  cachedToken = { id: latest.id, tokens: best, at: Date.now() }
+  return { id: latest.id, tokens: best }
 }
 
 // ---------------------------------------------------------------------------
@@ -668,7 +755,7 @@ export default Plugin.define({
     // inside a reactive scope; a plain value is the fallback so the plugin
     // still loads in a runtime without a resolvable solid-js.
     let setValue: (state: PollState | undefined) => void
-    let getValue: () => PollState | undefined
+    let getValue: (() => PollState | undefined) & { sessionTokens?: () => number | null }
     try {
       const solid = await import("solid-js")
       const [value, set] = solid.createSignal<PollState | undefined>(undefined)
@@ -689,12 +776,36 @@ export default Plugin.define({
     const setupLine = `[strata.metrics] setup: polling ${endpoint.baseUrl} (source=${source}, auth=${keyTag(endpoint.apiKey)})`
     debugLine(setupLine)
     console.log(setupLine)
+
+    // session tokens come from OpenCode's local service API; refreshed on a
+    // slow loop and on every metrics poll, then shown in the context bar
+    let currentTokens: number | null = null
+    const pollTokens = async () => {
+      try {
+        const r = await querySessionTokens()
+        if (r && r.tokens != null && r.tokens !== currentTokens) {
+          currentTokens = r.tokens
+          debugLine(`context tokens: ${r.tokens} (session ${r.id})`)
+          setValue(getValue())
+        } else if (r && r.tokens == null && currentTokens != null) {
+          // keep the last known count rather than flapping the bar
+        }
+      } catch {}
+    }
+    const tokenTimer = setInterval(() => void pollTokens(), 5_000)
+    void pollTokens()
+    stopFns.push(() => clearInterval(tokenTimer))
+
     disposePoller = startPoller(endpoint, {
       onUpdate: (state: PollState) => {
         setValue(state)
+        void pollTokens()
       },
     })
     stopFns.push(disposePoller)
+
+    // render reads tokens through this getter
+    getValue.sessionTokens = () => currentTokens
 
     // -- slot --------------------------------------------------------------
     const slotKey = options.slot === "footer" ? "prompt.footer" : "sidebar.content"
@@ -744,7 +855,7 @@ export function startPoller(
 
 function renderBlock(
   context: any,
-  getValue: () => PollState | undefined,
+  getValue: (() => PollState | undefined) & { sessionTokens?: () => number | null },
   opts: { options: Record<string, any> },
 ): any {
   const state = getValue()
@@ -757,18 +868,11 @@ function renderBlock(
       : false
   const colors = themeColors(context)
 
-  // the session context is derived live from the cached message data on the
-  // plugin context; the engine's context window comes from the snapshot
-  let contextTokens: number | null = null
-  try {
-    const route = context?.route?.current
-    const sid =
-      (route?.name === "session" ? (route?.params?.sessionID as string | undefined) : undefined) ??
-      (context?.data?.session?.current?.() as string | undefined)
-    contextTokens = sessionContextTokens(context?.data, sid)
-  } catch {}
+  // the session context is derived from OpenCode's own session storage; the
+  // engine's context window comes from the snapshot
   const maxCtx = state?.snapshot?.metrics?.engine?.max_context ?? null
   const width = SIDEBAR_WIDTH - 4
+  const contextTokens = (getValue.sessionTokens?.() ?? null) as number | null
 
   const rows: Row[] =
     showNa && !stale
