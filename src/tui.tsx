@@ -21,7 +21,7 @@
  *   3. http://127.0.0.1:8080 with no authentication
  */
 import { Plugin } from "@opencode/plugin/tui"
-import { appendFileSync, readFileSync } from "node:fs"
+import { appendFileSync, readFileSync, rmSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 
 /** The TUI runtime's TextAttributes.BOLD (its shim hides the enum). */
@@ -95,6 +95,8 @@ type Snapshot = {
 const POLL_INTERVAL_MS = 2_000
 const POLL_BACKOFF_MS = 10_000
 const POLL_TIMEOUT_MS = 5_000
+/** response-body cap; a metrics read never approaches this */
+const MAX_BODY_BYTES = 8 * 1024 * 1024
 const BAR_WIDTH = 12
 const WARN_RATIO = 0.7
 const CRIT_RATIO = 0.9
@@ -174,6 +176,38 @@ function normalizeBaseUrl(raw: string): string {
 
 export type DiscoveryResult = { endpoint: Endpoint; source: string }
 
+/** baseURL under either spelling; nested apiKey objects unwrap to their key */
+function baseUrlFrom(opt: any): string | undefined {
+  const b = opt?.baseURL ?? opt?.base_url
+  return typeof b === "string" && b ? b : undefined
+}
+
+function apiKeyFrom(opt: any): string | undefined {
+  const k = opt?.apiKey ?? opt?.api_key
+  if (typeof k === "string" && k) return k
+  if (k && typeof k === "object") {
+    const inner = k.key ?? k.value
+    if (typeof inner === "string" && inner) return inner
+  }
+  return undefined
+}
+
+/** first provider option record whose id or name mentions strata; the
+ * provider list in the plugin context can lack them, so the config file
+ * supplies the same match as a rescue. */
+function matchStrataOptions(
+  providers: readonly any[] | undefined,
+  cfgProviders: Record<string, ProviderOptions>,
+): any {
+  const listed = (providers ?? []).find((p: any) =>
+    /strata/i.test(`${p?.id ?? ""} ${p?.name ?? ""}`),
+  )
+  if (listed) return listed?.options ?? listed?.config?.options
+  const id = Object.keys(cfgProviders).find((id) => /strata/i.test(id))
+  if (id) return cfgProviders[id]
+  return undefined
+}
+
 /**
  * Find the Strata base URL and optional API key.
  *
@@ -198,19 +232,13 @@ export async function discoverServer(
   // in the plugin context can lack the key, so also read the user's config
   // file from disk as a rescue
   const cfgProviders = providersFromConfigFile()
-  const match =
-    (providers ?? []).find((p: any) => /strata/i.test(`${p?.id ?? ""} ${p?.name ?? ""}`)) ??
-    (Object.keys(cfgProviders).find((id) => /strata/i.test(id))
-      ? { id: Object.keys(cfgProviders).find((id) => /strata/i.test(id)), options: cfgProviders[Object.keys(cfgProviders).find((id) => /strata/i.test(id)) as string] }
-      : undefined)
-  const opt = match?.options ?? match?.config?.options
-  const base = opt?.baseURL ?? opt?.base_url
+  const opt = matchStrataOptions(providers, cfgProviders)
+  const base = baseUrlFrom(opt)
   if (base) {
-    const key = opt?.apiKey ?? opt?.api_key ?? (typeof opt?.apiKey === "object" ? opt.apiKey?.key : undefined)
-    if (typeof key === "string" && key) {
-      return { endpoint: { baseUrl: normalizeBaseUrl(base), apiKey: key }, source: "provider" }
+    return {
+      endpoint: { baseUrl: normalizeBaseUrl(base), apiKey: apiKeyFrom(opt) },
+      source: "provider",
     }
-    return { endpoint: { baseUrl: normalizeBaseUrl(base) }, source: "provider" }
   }
 
   // 2b. a config-file provider matched by id only (no list supplied, or the
@@ -219,7 +247,7 @@ export async function discoverServer(
     const id = Object.keys(cfgProviders).find((id) => /strata/i.test(id))
     const o = id ? cfgProviders[id] : undefined
     if (o?.baseURL) {
-      const endpoint = { baseUrl: normalizeBaseUrl(o.baseURL), apiKey: o.apiKey }
+      const endpoint = { baseUrl: normalizeBaseUrl(o.baseURL), apiKey: apiKeyFrom(o) }
       debugLine(`discovery via config-file: ${endpoint.baseUrl} key=${keyTag(endpoint.apiKey)}`)
       return { endpoint, source: "config-file" }
     }
@@ -229,9 +257,10 @@ export async function discoverServer(
   // exactly one provider defines one (single-server setup)
   if (Object.keys(cfgProviders).length === 1) {
     const only = Object.values(cfgProviders)[0]
-    if (only?.apiKey) {
+    const key = apiKeyFrom(only)
+    if (key) {
       return {
-        endpoint: { baseUrl: FALLBACK_BASE_URL, apiKey: only.apiKey },
+        endpoint: { baseUrl: FALLBACK_BASE_URL, apiKey: key },
         source: "config-file-key",
       }
     }
@@ -301,6 +330,11 @@ function keyTag(apiKey: string | undefined): string {
 
 function debugLine(msg: string): void {
   try {
+    // rotate: never let a live session grow this past 1 MiB
+    try {
+      const size = statSync(DEBUG_FILE).size
+      if (size > 1024 * 1024) rmSync(DEBUG_FILE)
+    } catch {}
     appendFileSync(DEBUG_FILE, `${new Date().toISOString()} ${msg}\n`)
   } catch {}
 }
@@ -320,7 +354,9 @@ function httpFailText(url: string, res: RawResponse, via: string, auth: string):
   return `HTTP ${res.status} on ${path} via ${via} auth=${auth} ${bits.join(" ")}`
 }
 
-/** transport choice, resolved on the first request */
+/** transport choice, resolved on the first request. Process-wide is
+ * deliberate: the choice is a property of the host runtime, not of one
+ * plugin instance. */
 let transportReady: "unknown" | "node" | "fetch" = "unknown"
 
 /**
@@ -333,36 +369,72 @@ async function rawGet(url: string, apiKey: string | undefined, timeoutMs: number
   const isHttps = u.protocol === "https:"
   const mod: any = await import(isHttps ? "node:https" : "node:http")
   return new Promise<RawResponse>((resolve, reject) => {
-    const req = mod.get(
-      {
-        hostname: u.hostname,
-        port: u.port || (isHttps ? 443 : 80),
-        path: `${u.pathname}${u.search}`,
-        headers: {
-          accept: "application/json",
-          ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
-        },
-        agent: new mod.Agent({ keepAlive: false }),
-        timeout: timeoutMs,
-      },
-      (res: any) => {
-        const chunks: Buffer[] = []
-        res.on("data", (c: Buffer) => chunks.push(c))
-        res.on("end", () => {
-          const headers: Record<string, string> = {}
-          for (const [k, v] of Object.entries(res.headers ?? {})) {
-            headers[k] = Array.isArray(v) ? v.join(", ") : String(v)
-          }
-          resolve({
-            status: res.statusCode ?? 0,
-            headers,
-            body: Buffer.concat(chunks).toString("utf8"),
-          })
-        })
-      },
+    let settled = false
+    let req: any
+    const streams: any[] = []
+    const done = (err?: Error, value?: RawResponse): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(deadline)
+      if (err) reject(err)
+      else resolve(value as RawResponse)
+      req?.destroy()
+      for (const s of streams) s.destroy()
+    }
+    // node's "timeout" option is an idle timeout; it resets on every byte.
+    // a dribbling server stalls such a read forever, so also enforce a hard
+    // deadline over the whole exchange.
+    const deadline = setTimeout(
+      () => done(new Error(`timeout after ${timeoutMs}ms`)),
+      timeoutMs,
     )
-    req.on("timeout", () => req.destroy(new Error(`timeout after ${timeoutMs}ms`)))
-    req.on("error", reject)
+    try {
+      req = mod.get(
+        {
+          hostname: u.hostname,
+          port: u.port || (isHttps ? 443 : 80),
+          path: `${u.pathname}${u.search}`,
+          headers: {
+            accept: "application/json",
+            ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+          },
+          agent: new mod.Agent({ keepAlive: false }),
+        },
+        (res: any) => {
+          const chunks: Buffer[] = []
+          let size = 0
+          streams.push(res)
+          res.on("data", (c: Buffer) => {
+            if (settled) return
+            size += c.length
+            if (size > MAX_BODY_BYTES) {
+              done(new Error(`body exceeds ${MAX_BODY_BYTES} bytes`))
+              return
+            }
+            chunks.push(c)
+          })
+          res.on("end", () => {
+            if (settled) return
+            const headers: Record<string, string> = {}
+            for (const [k, v] of Object.entries(res.headers ?? {})) {
+              headers[k] = Array.isArray(v) ? v.join(", ") : String(v)
+            }
+            done(undefined, {
+              status: res.statusCode ?? 0,
+              headers,
+              body: Buffer.concat(chunks).toString("utf8"),
+            })
+          })
+          // with no error listener an RST mid-body escapes this promise and
+          // crashes the process; route it into the same reject path
+          res.on("error", (e: Error) => done(e))
+        },
+      )
+    } catch (e) {
+      done(e as Error)
+      return
+    }
+    req.on("error", (e: Error) => done(e))
   })
 }
 
@@ -397,7 +469,9 @@ async function getJson(url: string, apiKey: string | undefined, timeoutMs: numbe
     transportReady === "node"
       ? await rawGet(url, apiKey, timeoutMs)
       : await fetchGet(url, apiKey, timeoutMs)
-  if (res.status >= 400) {
+  // a 2xx-or-nothing gate: a 3xx (redirect page) is not JSON and a 1xx
+  // should never surface, so both report as the failure they are
+  if (res.status < 200 || res.status >= 400) {
     const via = transportReady === "node" ? "node-http" : "fetch"
     const auth = apiKey ? `key len=${apiKey.length}` : "no key"
     throw new Error(httpFailText(url, res, via, auth))
@@ -441,6 +515,8 @@ export function createPoller(
     intervalMs?: number
     backoffMs?: number
     timeoutMs?: number
+    /** per-instance rolling means, updated from each good read */
+    keptMeans: { decode: number | null; prefill: number | null }
     /** called after every state change with the latest PollState */
     onUpdate: (state: PollState) => void
     /** called on clean teardown */
@@ -471,8 +547,8 @@ export function createPoller(
       const metrics = (await getJson(url, endpoint.apiKey, timeoutMs)) as Metrics
       // remember the rolling means; the live fields null out ~10 s at idle
       const live = metrics?.live
-      if (live?.tok_s_mean != null) keptMeans.decode = live.tok_s_mean
-      if (live?.prefill_tok_s_mean != null) keptMeans.prefill = live.prefill_tok_s_mean
+      if (live?.tok_s_mean != null) opts.keptMeans.decode = live.tok_s_mean
+      if (live?.prefill_tok_s_mean != null) opts.keptMeans.prefill = live.prefill_tok_s_mean
       if (failures > 0) debugLine(`poll recovered after ${failures} failures`)
       failures = 0
       lastError = undefined
@@ -484,10 +560,12 @@ export function createPoller(
       failures += 1
       lastError = err instanceof Error ? err.message : String(err)
       debugLine(`poll failed (${failures}): ${lastError} key=${keyTag(endpoint.apiKey)}`)
+      // keep the last good metrics in the snapshot: the sidebar holds the
+      // previous read with a "stale" note until the grace window runs out,
+      // then switches to n/a (see renderBlock)
       setState(() => {
         state.snapshot = {
           ...state.snapshot,
-          metrics: undefined,
           failures,
           error: lastError,
         }
@@ -518,19 +596,24 @@ export function createPoller(
 // Strata engine slot state (context bar source)
 // ---------------------------------------------------------------------------
 
-/** The latest slot record shown in the context bar. */
-let currentSlot: { id: number; tokens: number } | undefined
-/** false after the server answers /slots with 404 (no slot records). */
-let slotsSupported = true
-
-/** Rolling-window means, kept after the live fields null out at idle. */
-let keptMeans: { decode: number | null; prefill: number | null } = {
-  decode: null,
-  prefill: null,
+/** Per-instance state threaded into querySlotTokens and renderBlock.
+ * These were module globals before; two loads would have shared them. */
+export type SlotState = {
+  /** the latest slot record shown in the context bar */
+  currentSlot?: { tokens: number }
+  /** false after the server answers /slots with 404 (no slot records) */
+  slotsSupported: boolean
+  /** rolling-window means, kept after the live fields null out at idle */
+  keptMeans: { decode: number | null; prefill: number | null }
+  /** the one-shot theme probe writes once, on the first render */
+  renderProbeDone: boolean
 }
 
-/** the one-shot theme probe writes once, on the first render */
-let renderProbeDone = false
+export const newSlotState = (): SlotState => ({
+  slotsSupported: true,
+  keptMeans: { decode: null, prefill: null },
+  renderProbeDone: false,
+})
 
 /**
  * The context size for the bar: a busy slot's prompt size when a slot is
@@ -556,8 +639,8 @@ function slotTokensFrom(slots: unknown): number | null {
  * answer 404 without slot records). An idle slot still carries its last
  * prompt size, so the read keeps producing a value across idle time.
  */
-async function querySlotTokens(endpoint: Endpoint | DiscoveryResult): Promise<void> {
-  if (!slotsSupported) return
+async function querySlotTokens(endpoint: Endpoint | DiscoveryResult, ss: SlotState): Promise<void> {
+  if (!ss.slotsSupported) return
   const ep: Endpoint =
     "endpoint" in endpoint && (endpoint as DiscoveryResult).endpoint?.baseUrl
       ? (endpoint as DiscoveryResult).endpoint
@@ -568,14 +651,14 @@ async function querySlotTokens(endpoint: Endpoint | DiscoveryResult): Promise<vo
     const list = await getJson(`${base}/slots`, ep.apiKey, 2_000)
     const used = slotTokensFrom(list)
     if (used == null) return
-    if (currentSlot == null || currentSlot.tokens !== used) {
+    if (ss.currentSlot == null || ss.currentSlot.tokens !== used) {
       debugLine(`context tokens: ${used} (slot from ${base})`)
     }
-    currentSlot = { id: 0, tokens: used }
+    ss.currentSlot = { tokens: used }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     if (/HTTP 404/.test(msg)) {
-      slotsSupported = false
+      ss.slotsSupported = false
       debugLine("slot read: no /slots records (404); context bar disabled")
     }
   }
@@ -676,7 +759,12 @@ function dimColor(color: any, toward: any, amount = 0.7): any {
   return `#${hex2(r)}${hex2(g)}${hex2(b)}`
 }
 
-function buildRows(state: PollState | undefined, contextTokens: number | null, contextMax: number | null): Row[] {
+function buildRows(
+  state: PollState | undefined,
+  contextTokens: number | null,
+  contextMax: number | null,
+  ss: SlotState,
+): Row[] {
   const rows: Row[] = []
   const snap = state?.snapshot
   const metrics = snap?.metrics
@@ -711,8 +799,8 @@ function buildRows(state: PollState | undefined, contextTokens: number | null, c
   // the mean comes from the live fields, else the last seen value
   const decoding = phase === "generating"
   const reading = phase === "reading"
-  const decodeText = rate(live?.tok_s) ?? rate(live?.tok_s_mean) ?? rate(keptMeans.decode) ?? "-"
-  const prefillText = rate(live?.prefill_tok_s_mean) ?? rate(keptMeans.prefill) ?? "-"
+  const decodeText = rate(live?.tok_s) ?? rate(live?.tok_s_mean) ?? rate(ss.keptMeans.decode) ?? "-"
+  const prefillText = rate(live?.prefill_tok_s_mean) ?? rate(ss.keptMeans.prefill) ?? "-"
   rows.push({
     label: "decode",
     value: decodeText,
@@ -829,6 +917,8 @@ export default Plugin.define({
   async setup(context: any) {
     const options = (context?.options ?? {}) as Record<string, any>
     const stopFns: Array<() => void> = []
+    // per-instance state (context record, rolling means, probe flag)
+    const ss = newSlotState()
     let disposePoller: (() => void) | undefined
 
     const discovery = await discoverServer(
@@ -877,7 +967,7 @@ export default Plugin.define({
     // metrics poll, then shown in the context bar
     const pollTokens = async () => {
       try {
-        await querySlotTokens(endpoint)
+        await querySlotTokens(endpoint, ss)
         setValue(getValue())
       } catch {}
     }
@@ -885,6 +975,7 @@ export default Plugin.define({
     stopFns.push(() => clearInterval(tokenTimer))
 
     disposePoller = startPoller(endpoint, {
+      keptMeans: ss.keptMeans,
       onUpdate: (state: PollState) => {
         setValue(state)
         void pollTokens()
@@ -893,7 +984,7 @@ export default Plugin.define({
     stopFns.push(disposePoller)
 
     // render reads tokens through this getter
-    getValue.slotTokens = () => currentSlot?.tokens ?? null
+    getValue.slotTokens = () => ss.currentSlot?.tokens ?? null
 
     // -- slot --------------------------------------------------------------
     const slotKey = options.slot === "footer" ? "prompt.footer" : "sidebar.content"
@@ -901,7 +992,7 @@ export default Plugin.define({
       append: slotKey,
       render: () => {
         try {
-          return renderBlock(context, getValue, { options })
+          return renderBlock(context, getValue, { options, ss })
         } catch (err) {
           console.log("[strata.metrics] render failed", err)
           return (
@@ -926,7 +1017,7 @@ export default Plugin.define({
 
 export function startPoller(
   endpoint: Endpoint | DiscoveryResult,
-  handlers: { onUpdate: (state: PollState) => void },
+  handlers: { onUpdate: (state: PollState) => void; keptMeans: { decode: number | null; prefill: number | null } },
 ): () => void {
   // accept either an Endpoint or the DiscoveryResult wrapper from
   // discoverServer; the old code passed the wrapper, which produced the
@@ -936,6 +1027,7 @@ export function startPoller(
       ? (endpoint as DiscoveryResult).endpoint
       : (endpoint as Endpoint)
   const poller = createPoller(ep, {
+    keptMeans: handlers.keptMeans,
     onUpdate: handlers.onUpdate,
   })
   return () => poller.dispose()
@@ -944,7 +1036,7 @@ export function startPoller(
 function renderBlock(
   context: any,
   getValue: (() => PollState | undefined) & { slotTokens?: () => number | null },
-  opts: { options: Record<string, any> },
+  opts: { options: Record<string, any>; ss: SlotState },
 ): any {
   const state = getValue()
   const showNa = state?.snapshot?.failures != null && state.snapshot.failures > 0
@@ -956,8 +1048,8 @@ function renderBlock(
       : false
   const colors = themeColors(context)
   // one-shot probe of the theme tokens this render receives
-  if (!renderProbeDone) {
-    renderProbeDone = true
+  if (!opts.ss.renderProbeDone) {
+    opts.ss.renderProbeDone = true
     const asHex = (c: any) => {
       const p = toRGB(c)
       if (!p) return "n/a"
@@ -991,7 +1083,7 @@ function renderBlock(
           },
           { label: "err", value: (state!.snapshot.error ?? "unreachable").slice(0, width - 8) },
         ]
-      : buildRows(state, contextTokens, maxCtx)
+      : buildRows(state, contextTokens, maxCtx, ss)
 
   if (stale && rows.length > 0) {
     const first = rows[0]
@@ -1003,7 +1095,9 @@ function renderBlock(
   }
 
   // box + padding
-  const labelWidth = Math.max(...rows.map((r) => r.label.length), 8)
+  // the 8 floor keeps an empty rows list from collapsing labelWidth to
+  // -Infinity, where padEnd throws a RangeError
+  const labelWidth = Math.max(8, ...rows.map((r) => r.label.length))
   // labels are quieter than values; warn/crit rows keep full color
   const labelColor = colors.label ?? colors.muted ?? colors.text
   const baseColor = colors.muted ?? colors.text

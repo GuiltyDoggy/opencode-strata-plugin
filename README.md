@@ -1,19 +1,25 @@
 # opencode-strata-metrics
 
-An OpenCode v2 TUI plugin. The plugin shows live metrics from a local Strata inference server inside the sidebar:
+An OpenCode v2 TUI plugin. The plugin polls a local Strata inference server and shows live metrics in the sidebar:
 
-- context usage: tokens of the current session vs the model context window
-- decode speed: output tok/s
-- prefill speed: prompt-processing tok/s
-- VRAM: used vs total, plus GPU util, temp, power
-- RAM: used vs total
+- context: prompt tokens in use vs the model context window, with a bar
+- decode: output tok/s; the live rate while generating, else the rolling mean
+- prefill: prompt-processing tok/s; the rolling mean stays on at idle
+- reuse: share of the prompt served from KV cache; live or lifetime
+- moe: share of expert weights resident in VRAM
+- mtp: speculative draft acceptance (accepted vs offered), lifetime
+- vram: used vs total, with a bar
+- gpu: load, temperature, power
+- ram: used vs total, with a bar
+- phase: engine state and queue length
 
-Strata is a llama.cpp-derived server with its own HTTP layer. The plugin reads `GET /metrics`, which Strata exposes as JSON. Basalt (a Strata fork) shares the same surface.
+Strata is a llama.cpp-derived server with its own HTTP layer. The plugin reads `GET /metrics`. It reads `GET /slots` for the context bar. Basalt shares both surfaces.
 
 ## Requirements
 
 - OpenCode v2.2 or newer (verified on v2.5.1)
 - Strata at a reachable base URL; the default is `http://127.0.0.1:8080`
+- `GET /slots` is optional. A 404 disables the context bar alone; other rows stay on.
 
 ## Install (local directory)
 
@@ -28,11 +34,13 @@ OpenCode discovers the directory and loads `src/tui.tsx`. No build step exists.
 
 ## Config
 
-The plugin finds the server in this order:
+The plugin finds the server and the key in this order:
 
 1. Plugin options `server` and `apiKey`, if set
 2. A provider whose id or name contains "strata"; the plugin copies that provider's `baseURL` and `apiKey`
-3. `http://127.0.0.1:8080` without authentication
+3. A provider in `~/.config/opencode/opencode.json(c)` matched by a "strata" id; same copy
+4. Exactly one provider in the config file: its `apiKey`, with the default base URL
+5. `http://127.0.0.1:8080` without authentication
 
 Set options in `~/.config/opencode/opencode.jsonc`:
 
@@ -52,26 +60,45 @@ Set options in `~/.config/opencode/opencode.jsonc`:
 }
 ```
 
-The default slot is `sidebar.content`. The sidebar shows only above 120 terminal columns.
+The default slot is `sidebar.content`. `slot: "footer"` renders into `prompt.footer`. `title` names the block (default "Strata"). The sidebar shows only above 120 terminal columns.
+
+Requests go over `node:http` with one Bearer key; a global `fetch` fallback covers a host without `node:http`. Logs show the key length and the last 4 characters only.
 
 ## Metrics source
 
-One poll every 2 s; one request in flight; 5 s timeout; backoff to 10 s on errors:
+One poll every 2 s; one request in flight; 5 s timeout; backoff to 10 s on errors. `/metrics` fields map to rows:
 
-- `live.state` → phase line (idle | reading | generating)
-- `live.tok_s` → decode rate
-- `live.prefill_tok_s_mean` → prefill rate
-- `hardware.gpu_mem_used` / `hardware.gpu_mem_total` → VRAM bar
-- `hardware.gpu_util`, `gpu_temp`, `gpu_power` → GPU line
-- `hardware.ram_used` / `hardware.ram_total` → RAM bar
+- `live.state`, `live.queued` → phase row
+- `live.tok_s`, `live.tok_s_mean` → decode row; the last seen mean stays on at idle
+- `live.prefill_tok_s_mean` → prefill row; the last seen mean stays on at idle
+- `live.reused` / `live.prompt_total` → reuse row, per request
+- `totals.reused` / `totals.prompt_tokens` → reuse row, lifetime
+- `engine.vram_experts + engine.host_experts` → moe row
+- `totals.drafts_offered` / `totals.drafts_accepted`, `engine.drafting` → mtp row
+- `hardware.gpu_mem_used` / `hardware.gpu_mem_total` → vram bar
+- `hardware.gpu_util`, `hardware.gpu_temp`, `hardware.gpu_power` → gpu row
+- `hardware.ram_used` / `hardware.ram_total` → ram bar
 - `engine.max_context` → context-window denominator
 
-Tokens for the context bar come from OpenCode session data. When Strata carries no data for a metric, the plugin shows `-`.
+The moe and mtp rows stay hidden when the snapshot has no fitting fields. A missing metric shows `-`.
+
+## Context bar
+
+The used count comes from `GET /slots` (`n_prompt_tokens`), not from OpenCode session data. The read runs on every poll and every 5 s. An idle slot keeps its last full prompt size, so the bar matches the Strata monitor across idle time. The row shows `12% 32.6k/262k`. The context bar turns yellow at 70% and red at 90%; the vram bar uses the same thresholds.
+
+## Colors
+
+The plugin reads theme tokens on each render. The title uses the theme text color and bold. Rows share one muted tone: the theme's own muted token when present, else text blended toward the background. Warn and crit rows keep the theme warning or error colors. Colors pass as hex strings; an unknown token drops the color prop and keeps the default.
+
+## Diagnostics
+
+`/tmp/strata-metrics-debug.log` records setup, poll failures with a masked key tag, and context token changes. The OpenCode log misses plugin console output, so start there. On failures the sidebar shows `n/a` with the failure count and the reason.
 
 ## Troubleshooting
 
-- No block: resize above 120 columns; check `~/.local/share/opencode/log/opencode.log` for "plugin operation failed" lines.
+- No block: resize above 120 columns; check the debug log for a setup line; check the provider id for "strata".
 - `n/a`: the server did not answer; the plugin backs off and recovers alone.
+- No context bar: `GET /slots` answered 404; the bar stays off.
 - Wrong server: set the plugin option `server`.
 
 ## License
