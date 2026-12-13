@@ -293,7 +293,12 @@ function providersFromConfigFile(): Record<string, ProviderOptions> {
     const p = `${home}/${rel}`
     try {
       const text = readFileSync(p, "utf8")
-      // strip line comments and trailing commas so jsonc parses as JSON
+      // strip line comments and trailing commas so jsonc parses as JSON.
+      // known limitation: these regexes run on raw text, so a string value
+      // containing "//", "/*", "*/" or a ", }" sequence could be corrupted or
+      // made unparseable. This is a rescue path that fails safe — an
+      // unparseable file falls through to the next config source — so a
+      // hand-rolled string-aware scanner is not worth the risk here.
       const cleaned = text
         .replace(/^\s*\/\/.*$/gm, "")
         .replace(/\/\*[\s\S]*?\*\//g, "")
