@@ -60,7 +60,7 @@ Set options in `~/.config/opencode/opencode.jsonc`:
 }
 ```
 
-The default slot is `sidebar.content`. `slot: "footer"` renders into `prompt.footer`. `title` names the block (default "Strata"). The sidebar shows only above 120 terminal columns.
+The default slot is `sidebar.content`. `slot: "footer"` renders into `prompt.footer`. `title` names the block (default "Strata"). `fallback` defaults to enabled; set `"fallback": false` to skip the `http://127.0.0.1:8080` fallback when no provider or option resolves. The sidebar shows only above 120 terminal columns.
 
 Requests go over `node:http` with one Bearer key; a global `fetch` fallback covers a host without `node:http`. Every read carries a 5 s timeout, an 8 MB response cap, and fails loudly on a non-2xx status (a redirect is an error, never a parse).
 

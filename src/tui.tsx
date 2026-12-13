@@ -667,6 +667,8 @@ export const newSlotState = (): SlotState => ({
  * The context size for the bar: a busy slot's prompt size when a slot is
  * active, otherwise the slot's own record. A llama.cpp slot keeps the last
  * full prompt size while idle, which is the number the monitor UI shows.
+ * With parallel slots this returns the first busy slot, else the first idle
+ * one; a single active session is the expected case.
  */
 function slotTokensFrom(slots: unknown): number | null {
   if (!Array.isArray(slots)) return null
@@ -935,6 +937,7 @@ function buildRows(
   }
 
   const gpuBits: string[] = []
+  // Strata reports gpu_util as a 0-100 percentage; a 0-1 server would read "0%"
   const util = clampPercent(hw?.gpu_util != null ? hw.gpu_util / 100 : null)
   if (util) gpuBits.push(util)
   if (hw?.gpu_temp != null && Number.isFinite(hw.gpu_temp)) gpuBits.push(`${Math.round(hw.gpu_temp)}°C`)
@@ -1034,7 +1037,9 @@ export default Plugin.define({
     // and a signal poke only when the token count changes
     let slotInFlight = false
     let lastSlotTry = 0
-    let lastPoked: number | null | undefined
+    // null, not undefined: the first read (no slot yet) is also null, so the
+    // initial state does not trigger a phantom poke
+    let lastPoked: number | null = null
     const pokeIfTokensChanged = () => {
       const tokens = ss.currentSlot?.tokens ?? null
       if (tokens === lastPoked) return
@@ -1055,6 +1060,8 @@ export default Plugin.define({
         slotInFlight = false
       }
     }
+    // backstop: the poller's onUpdate already pokes pollTokens on every poll,
+    // so this only matters if that ever stops firing; the 4 s gate dominates
     const tokenTimer = setInterval(() => void pollTokens(), 5_000)
     stopFns.push(() => clearInterval(tokenTimer))
 
