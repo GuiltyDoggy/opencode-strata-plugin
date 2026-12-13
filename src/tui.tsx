@@ -968,6 +968,9 @@ export default Plugin.define({
     // per-instance state (context record, rolling means)
     const ss = newSlotState()
     let disposePoller: (() => void) | undefined
+    // render-failure dedupe: signature of the last logged error and its count
+    let lastRenderSig = ""
+    let renderErrCount = 0
 
     // a throwing provider list must not kill setup before discovery can log;
     // discoverServer already treats a missing list as "fall through" to the
@@ -1070,10 +1073,19 @@ export default Plugin.define({
           return renderBlock(context, getValue, { options, ss })
         } catch (err) {
           // console lines never reach the OpenCode log; put the stack where
-          // the diagnostics file lives
-          debugLine(
-            `render failed: ${err instanceof Error ? `${err.name}: ${err.message}\n${err.stack ?? ""}` : String(err)}`,
-          )
+          // the diagnostics file lives. Dedupe: a persistently throwing render
+          // would otherwise write a full stack every frame; log the first
+          // occurrence in full and repeats only as a count.
+          const sig = err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+          if (sig !== lastRenderSig) {
+            lastRenderSig = sig
+            renderErrCount = 1
+            debugLine(
+              `render failed: ${err instanceof Error ? `${err.name}: ${err.message}\n${err.stack ?? ""}` : String(err)}`,
+            )
+          } else if (++renderErrCount % 50 === 0) {
+            debugLine(`render failed x${renderErrCount} (same error): ${sig}`)
+          }
           console.log("[strata.metrics] render failed", err)
           return (
             <box>
