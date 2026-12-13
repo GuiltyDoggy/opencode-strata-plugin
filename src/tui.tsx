@@ -95,6 +95,8 @@ type Snapshot = {
 const POLL_INTERVAL_MS = 2_000
 const POLL_BACKOFF_MS = 10_000
 const POLL_TIMEOUT_MS = 5_000
+/** at most one /slots read per this window, whichever trigger fires */
+const SLOT_MIN_INTERVAL_MS = 4_000
 /** response-body cap; a metrics read never approaches this */
 const MAX_BODY_BYTES = 8 * 1024 * 1024
 const BAR_WIDTH = 12
@@ -192,22 +194,6 @@ function apiKeyFrom(opt: any): string | undefined {
   return undefined
 }
 
-/** first provider option record whose id or name mentions strata; the
- * provider list in the plugin context can lack them, so the config file
- * supplies the same match as a rescue. */
-function matchStrataOptions(
-  providers: readonly any[] | undefined,
-  cfgProviders: Record<string, ProviderOptions>,
-): any {
-  const listed = (providers ?? []).find((p: any) =>
-    /strata/i.test(`${p?.id ?? ""} ${p?.name ?? ""}`),
-  )
-  if (listed) return listed?.options ?? listed?.config?.options
-  const id = Object.keys(cfgProviders).find((id) => /strata/i.test(id))
-  if (id) return cfgProviders[id]
-  return undefined
-}
-
 /**
  * Find the Strata base URL and optional API key.
  *
@@ -230,9 +216,18 @@ export async function discoverServer(
 
   // 2. a provider whose id or name contains "strata"; the provider record
   // in the plugin context can lack the key, so also read the user's config
-  // file from disk as a rescue
+  // file from disk as a rescue. one scan of the config ids serves the
+  // list match and the config-file-only paths below.
   const cfgProviders = providersFromConfigFile()
-  const opt = matchStrataOptions(providers, cfgProviders)
+  const cfgId = Object.keys(cfgProviders).find((id) => /strata/i.test(id))
+  const listed = (providers ?? []).find((p: any) =>
+    /strata/i.test(`${p?.id ?? ""} ${p?.name ?? ""}`),
+  )
+  const opt = listed
+    ? listed?.options ?? listed?.config?.options
+    : cfgId != null
+      ? cfgProviders[cfgId]
+      : undefined
   const base = baseUrlFrom(opt)
   if (base) {
     return {
@@ -243,9 +238,8 @@ export async function discoverServer(
 
   // 2b. a config-file provider matched by id only (no list supplied, or the
   // list carried no baseURL); use its baseURL and key together
-  if (base == null && Object.keys(cfgProviders).length > 0) {
-    const id = Object.keys(cfgProviders).find((id) => /strata/i.test(id))
-    const o = id ? cfgProviders[id] : undefined
+  if (base == null && cfgId != null) {
+    const o = cfgProviders[cfgId]
     if (o?.baseURL) {
       const endpoint = { baseUrl: normalizeBaseUrl(o.baseURL), apiKey: apiKeyFrom(o) }
       debugLine(`discovery via config-file: ${endpoint.baseUrl} key=${keyTag(endpoint.apiKey)}`)
@@ -328,14 +322,28 @@ function keyTag(apiKey: string | undefined): string {
   return `len=${apiKey.length} ..${apiKey.slice(-4)}`
 }
 
+/** current size of the debug file in bytes; statSync runs once, on the first write */
+let debugBytes = 0
+let debugSized = false
+
 function debugLine(msg: string): void {
   try {
     // rotate: never let a live session grow this past 1 MiB
-    try {
-      const size = statSync(DEBUG_FILE).size
-      if (size > 1024 * 1024) rmSync(DEBUG_FILE)
-    } catch {}
-    appendFileSync(DEBUG_FILE, `${new Date().toISOString()} ${msg}\n`)
+    if (!debugSized) {
+      try {
+        debugBytes = statSync(DEBUG_FILE).size
+      } catch {}
+      debugSized = true
+    }
+    if (debugBytes > 1024 * 1024) {
+      try {
+        rmSync(DEBUG_FILE)
+      } catch {}
+      debugBytes = 0
+    }
+    const line = `${new Date().toISOString()} ${msg}`
+    debugBytes += Buffer.byteLength(line, "utf8") + 1
+    appendFileSync(DEBUG_FILE, `${line}\n`)
   } catch {}
 }
 
@@ -358,6 +366,10 @@ function httpFailText(url: string, res: RawResponse, via: string, auth: string):
  * deliberate: the choice is a property of the host runtime, not of one
  * plugin instance. */
 let transportReady: "unknown" | "node" | "fetch" = "unknown"
+/** node http(s) module and agent, built once per protocol; keepAlive stays
+ * off, so every request still opens a fresh socket without rebuilding these */
+const httpMods: Partial<Record<"http" | "https", any>> = {}
+const httpAgents: Partial<Record<"http" | "https", any>> = {}
 
 /**
  * Raw GET over node:http(s). Deliberately avoids the global fetch object:
@@ -367,7 +379,12 @@ let transportReady: "unknown" | "node" | "fetch" = "unknown"
 async function rawGet(url: string, apiKey: string | undefined, timeoutMs: number): Promise<RawResponse> {
   const u = new URL(url)
   const isHttps = u.protocol === "https:"
-  const mod: any = await import(isHttps ? "node:https" : "node:http")
+  const proto: "http" | "https" = isHttps ? "https" : "http"
+  let mod: any = httpMods[proto]
+  if (!mod) {
+    mod = await import(isHttps ? "node:https" : "node:http")
+    httpMods[proto] = mod
+  }
   return new Promise<RawResponse>((resolve, reject) => {
     let settled = false
     let req: any
@@ -388,6 +405,12 @@ async function rawGet(url: string, apiKey: string | undefined, timeoutMs: number
       () => done(new Error(`timeout after ${timeoutMs}ms`)),
       timeoutMs,
     )
+    // one agent per protocol; keepAlive off keeps the fresh-connection policy
+    let agent = httpAgents[proto]
+    if (!agent) {
+      agent = new mod.Agent({ keepAlive: false })
+      httpAgents[proto] = agent
+    }
     try {
       req = mod.get(
         {
@@ -398,7 +421,7 @@ async function rawGet(url: string, apiKey: string | undefined, timeoutMs: number
             accept: "application/json",
             ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
           },
-          agent: new mod.Agent({ keepAlive: false }),
+          agent,
         },
         (res: any) => {
           const chunks: Buffer[] = []
@@ -459,7 +482,7 @@ async function fetchGet(url: string, apiKey: string | undefined, timeoutMs: numb
 async function getJson(url: string, apiKey: string | undefined, timeoutMs: number) {
   if (transportReady === "unknown") {
     try {
-      await import("node:http")
+      httpMods.http ??= await import("node:http")
       transportReady = "node"
     } catch {
       transportReady = "fetch"
@@ -483,21 +506,6 @@ async function getJson(url: string, apiKey: string | undefined, timeoutMs: numbe
   }
 }
 
-export type ServerKind = "strata" | "basalt" | "llama" | "unknown"
-
-/** Identify the server via /health: Strata reports service:"strata", Basalt "basalt". */
-export async function probeServer(endpoint: Endpoint): Promise<ServerKind> {
-  try {
-    const health = await getJson(`${endpoint.baseUrl}/health`, endpoint.apiKey, 1_500)
-    const service = health?.service ?? health?.status?.service
-    if (service === "strata") return "strata"
-    if (service === "basalt") return "basalt"
-    return "unknown"
-  } catch {
-    return "unknown"
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Poller
 // ---------------------------------------------------------------------------
@@ -506,7 +514,6 @@ export async function probeServer(endpoint: Endpoint): Promise<ServerKind> {
 
 export type PollState = {
   snapshot: Snapshot
-  kind: ServerKind
 }
 
 export function createPoller(
@@ -526,7 +533,7 @@ export function createPoller(
   const intervalMs = opts.intervalMs ?? POLL_INTERVAL_MS
   const backoffMs = opts.backoffMs ?? POLL_BACKOFF_MS
   const timeoutMs = opts.timeoutMs ?? POLL_TIMEOUT_MS
-  const state: PollState = { snapshot: { failures: 0 }, kind: "unknown" }
+  const state: PollState = { snapshot: { failures: 0 } }
   const url = `${endpoint.baseUrl}/metrics`
 
   let stopped = false
@@ -605,14 +612,11 @@ export type SlotState = {
   slotsSupported: boolean
   /** rolling-window means, kept after the live fields null out at idle */
   keptMeans: { decode: number | null; prefill: number | null }
-  /** the one-shot theme probe writes once, on the first render */
-  renderProbeDone: boolean
 }
 
 export const newSlotState = (): SlotState => ({
   slotsSupported: true,
   keptMeans: { decode: null, prefill: null },
-  renderProbeDone: false,
 })
 
 /**
@@ -917,7 +921,7 @@ export default Plugin.define({
   async setup(context: any) {
     const options = (context?.options ?? {}) as Record<string, any>
     const stopFns: Array<() => void> = []
-    // per-instance state (context record, rolling means, probe flag)
+    // per-instance state (context record, rolling means)
     const ss = newSlotState()
     let disposePoller: (() => void) | undefined
 
@@ -963,13 +967,31 @@ export default Plugin.define({
     console.log(setupLine)
 
     // context comes from the engine's own slot state (the same record the
-    // Strata monitor UI shows); refreshed on a slow loop and on every
-    // metrics poll, then shown in the context bar
+    // Strata monitor UI shows); refreshed from the metrics poller and a slow
+    // backstop timer, with at most one /slots read per SLOT_MIN_INTERVAL_MS
+    // and a signal poke only when the token count changes
+    let slotInFlight = false
+    let lastSlotTry = 0
+    let lastPoked: number | null | undefined
+    const pokeIfTokensChanged = () => {
+      const tokens = ss.currentSlot?.tokens ?? null
+      if (tokens === lastPoked) return
+      lastPoked = tokens
+      setValue(getValue())
+    }
     const pollTokens = async () => {
+      if (slotInFlight) return
+      const now = Date.now()
+      if (now - lastSlotTry < SLOT_MIN_INTERVAL_MS) return
+      lastSlotTry = now
+      slotInFlight = true
       try {
         await querySlotTokens(endpoint, ss)
-        setValue(getValue())
-      } catch {}
+        pokeIfTokensChanged()
+      } catch {
+      } finally {
+        slotInFlight = false
+      }
     }
     const tokenTimer = setInterval(() => void pollTokens(), 5_000)
     stopFns.push(() => clearInterval(tokenTimer))
@@ -1052,25 +1074,6 @@ function renderBlock(
       ? Date.now() - state.snapshot.at < POLL_BACKOFF_MS
       : false
   const colors = themeColors(context)
-  // one-shot probe of the theme tokens this render receives
-  if (!opts.ss.renderProbeDone) {
-    opts.ss.renderProbeDone = true
-    const asHex = (c: any) => {
-      const p = toRGB(c)
-      if (!p) return "n/a"
-      const h = (v: number) =>
-        Math.round(Math.max(0, Math.min(255, p.one ? v * 255 : v))).toString(16).padStart(2, "0")
-      return `#${h(p.r)}${h(p.g)}${h(p.b)}`
-    }
-    const t = context?.theme
-    const cur = t?.current ?? t
-    const candidates = Object.keys(cur ?? {})
-      .filter((k) => /muted|dim|secondary|subtle|faint|accent/i.test(k))
-      .join("|")
-    debugLine(
-      `theme probe: text=${asHex(colors.text)} muted=${asHex(colors.muted)} label=${asHex(colors.label)} bg=${asHex(colors.background)} muteish=${candidates}`,
-    )
-  }
 
   // the used tokens come from the engine's slot record, not from OpenCode
   // message history; the window size comes from the snapshot

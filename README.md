@@ -66,7 +66,7 @@ Requests go over `node:http` with one Bearer key; a global `fetch` fallback cove
 
 ## Metrics source
 
-One poll every 2 s; one request in flight; 5 s timeout; backoff to 10 s on errors. `/metrics` fields map to rows:
+One poll every 2 s; one request in flight; 5 s timeout; backoff to 10 s on errors. At a healthy rate the two reads together stay at about one request per second: `/metrics` every 2 s, `/slots` at most once per 4 s. `/metrics` fields map to rows:
 
 - `live.state`, `live.queued` → phase row
 - `live.tok_s`, `live.tok_s_mean` → decode row; the last seen mean stays on at idle
@@ -84,7 +84,7 @@ The moe and mtp rows stay hidden when the snapshot has no fitting fields. A miss
 
 ## Context bar
 
-The used count comes from `GET /slots` (`n_prompt_tokens`), not from OpenCode session data. The read runs on every poll and every 5 s. An idle slot keeps its last full prompt size, so the bar matches the Strata monitor across idle time. The row shows `12% 32.6k/262k`. The context bar turns yellow at 70% and red at 90%; the vram bar uses the same thresholds.
+The used count comes from `GET /slots` (`n_prompt_tokens`), not from OpenCode session data. The read runs at most once per 4 s, triggered by a metrics poll or a 5 s timer, with one read in flight. An idle slot keeps its last full prompt size, so the bar matches the Strata monitor across idle time. The row shows `12% 32.6k/262k`. The context bar turns yellow at 70% and red at 90%; the vram bar uses the same thresholds.
 
 ## Colors
 
