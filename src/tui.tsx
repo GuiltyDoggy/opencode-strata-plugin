@@ -925,10 +925,19 @@ export default Plugin.define({
     const ss = newSlotState()
     let disposePoller: (() => void) | undefined
 
-    const discovery = await discoverServer(
-      (await context?.data?.location?.provider?.list?.(context?.location)) ?? (await context?.data?.location?.provider?.list?.()) ?? undefined,
-      options,
-    )
+    // a throwing provider list must not kill setup before discovery can log;
+    // discoverServer already treats a missing list as "fall through" to the
+    // config file and localhost sources
+    let listedProviders: readonly any[] | undefined
+    try {
+      listedProviders =
+        (await context?.data?.location?.provider?.list?.(context?.location)) ??
+        (await context?.data?.location?.provider?.list?.()) ??
+        undefined
+    } catch {
+      // leave undefined; discovery falls back
+    }
+    const discovery = await discoverServer(listedProviders, options)
     if (!discovery) {
       context?.ui?.toast?.show?.({
         variant: "error",
