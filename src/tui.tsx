@@ -21,7 +21,7 @@
  *   3. http://127.0.0.1:8080 with no authentication
  */
 import { Plugin } from "@opencode/plugin/tui"
-import { appendFileSync, chmodSync, readFileSync, rmSync, statSync } from "node:fs"
+import { appendFileSync, chmodSync, readFileSync, renameSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 
 /** The TUI runtime's TextAttributes.BOLD (its shim hides the enum). */
@@ -335,7 +335,6 @@ let debugChmodded = false
 
 function debugLine(msg: string): void {
   try {
-    // rotate: never let a live session grow this past 1 MiB
     if (!debugSized) {
       try {
         debugBytes = statSync(DEBUG_FILE).size
@@ -344,9 +343,11 @@ function debugLine(msg: string): void {
       }
       debugSized = true
     }
+    // rotate: keep one generation (.1) instead of deleting, so a crash right
+    // after rotation still leaves history; never grow past 1 MiB
     if (debugBytes > 1024 * 1024) {
       try {
-        rmSync(DEBUG_FILE)
+        renameSync(DEBUG_FILE, `${DEBUG_FILE}.1`)
       } catch {}
       debugBytes = 0
       debugChmodded = false // the next append creates a fresh file
