@@ -628,7 +628,7 @@ function buildRows(state: PollState | undefined, contextTokens: number | null, c
     const used = contextTokens
     const max = contextMax ?? engine?.max_context ?? null
     if (used != null && max != null && max > 0) {
-      const bar = makeBar(used, max, `${compact(used)}/${compact(max)} tok`)
+      const bar = makeBar(used, max, `${compact(used)}/${compact(max)}`)
       rows.push({
         label: "context",
         value: `${bar.bar} ${bar.text}`,
