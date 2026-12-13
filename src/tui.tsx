@@ -602,8 +602,11 @@ function themeColors(context: any) {
   return {
     text: resolve("text"),
     muted: resolve("textMuted"),
+    /** labels sit between muted and background */
+    label: dimColor(resolve("textMuted"), resolve("background"), 0.4),
     warning: resolve("warning"),
     error: resolve("error"),
+    background: resolve("background"),
   }
 }
 
@@ -958,7 +961,8 @@ function renderBlock(
 
   // box + padding
   const labelWidth = Math.max(...rows.map((r) => r.label.length), 8)
-  // values sit most of the way to the muted color; warn/crit keep full color
+  // labels are quieter than values; warn/crit rows keep full color
+  const labelColor = colors.label ?? colors.muted
   const baseColor = dimColor(colors.text, colors.muted) ?? colors.muted
   const lines = rows.map((row) => {
     const color = rowColor(row, colors) ?? baseColor
@@ -966,10 +970,10 @@ function renderBlock(
     const value = String(row.value).slice(0, Math.max(0, width - labelWidth))
     return (
       <box flexDirection="row" width={width}>
-        <text {...fgProps(colors.muted)}>{label}</text>
+        <text {...fgProps(labelColor)}>{label}</text>
         <text {...fgProps(color)}>{value}</text>
         {row.note && (
-          <text {...fgProps(row.warn ? colors.warning : colors.muted)}> {String(row.note)}</text>
+          <text {...fgProps(row.warn ? colors.warning : labelColor)}> {String(row.note)}</text>
         )}
       </box>
     )
