@@ -9,8 +9,9 @@ An OpenCode v2 TUI plugin. The plugin polls a local Strata inference server and 
 - moe: share of expert weights resident in VRAM
 - hit: share of the newest finished request's expert lookups served from the VRAM cache, plus the PCIe-read share when reported; hidden when the engine reports no expert-cache counters
 - mtp: speculative draft acceptance (accepted vs offered), lifetime
-- vram: used vs total, with a bar
 - gpu: load, temperature, power
+- vram: used vs total, with a bar
+- cpu: load percentage; hidden when the engine reports none
 - ram: used vs total, with a bar
 - phase: engine state and queue length
 
@@ -79,6 +80,7 @@ One poll every 2 s; one request in flight; 5 s timeout; backoff to 10 s on error
 - `hardware.gpu_mem_used` / `hardware.gpu_mem_total` → vram bar
 - `hardware.gpu_util`, `hardware.gpu_temp`, `hardware.gpu_power` → gpu row
 - `hardware.ram_used` / `hardware.ram_total` → ram bar
+- `hardware.cpu` → cpu row
 - `engine.max_context` → context-window denominator
 - `live.prompt_tokens` / `live.reused` / `live.prompt_read` / `live.generated` and `requests[0].prompt_tokens` / `output_tokens` → context bar
 - `requests[0].hit_rate` / `pcie_share` → hit row

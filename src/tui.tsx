@@ -15,6 +15,7 @@
  *   - MTP acceptance   (accepted vs offered speculative drafts, lifetime)
  *   - VRAM            (gpu_mem_used / gpu_mem_total, plus util/temp/power)
  *   - RAM             (ram_used / ram_total)
+ *   - CPU             (cpu, load percentage)
  *
  * The server is authenticated with the Bearer key of the OpenCode provider
  * record, when one is configured. Discovery order:
@@ -1016,6 +1017,15 @@ function buildRows(
     })
   }
 
+  // ---- GPU ----
+  const gpuBits: string[] = []
+  // Strata reports gpu_util as a 0-100 percentage; a 0-1 server would read "0%"
+  const util = clampPercent(hw?.gpu_util != null ? hw.gpu_util / 100 : null)
+  if (util) gpuBits.push(util)
+  if (hw?.gpu_temp != null && Number.isFinite(hw.gpu_temp)) gpuBits.push(`${Math.round(hw.gpu_temp)}°C`)
+  if (hw?.gpu_power != null && Number.isFinite(hw.gpu_power)) gpuBits.push(`${Math.round(hw.gpu_power)}W`)
+  if (gpuBits.length > 0) rows.push({ label: "gpu", value: gpuBits.join(" · ") })
+
   // ---- VRAM ----
   const vram = memoryBar(hw?.gpu_mem_used, hw?.gpu_mem_total)
   if (vram) {
@@ -1030,13 +1040,10 @@ function buildRows(
     rows.push({ label: "vram", value: "-/- GiB" })
   }
 
-  const gpuBits: string[] = []
-  // Strata reports gpu_util as a 0-100 percentage; a 0-1 server would read "0%"
-  const util = clampPercent(hw?.gpu_util != null ? hw.gpu_util / 100 : null)
-  if (util) gpuBits.push(util)
-  if (hw?.gpu_temp != null && Number.isFinite(hw.gpu_temp)) gpuBits.push(`${Math.round(hw.gpu_temp)}°C`)
-  if (hw?.gpu_power != null && Number.isFinite(hw.gpu_power)) gpuBits.push(`${Math.round(hw.gpu_power)}W`)
-  if (gpuBits.length > 0) rows.push({ label: "gpu", value: gpuBits.join(" · ") })
+  // ---- CPU ----
+  // Strata reports cpu as a 0-100 percentage, same unit as gpu_util
+  const cpu = clampPercent(hw?.cpu != null ? hw.cpu / 100 : null)
+  if (cpu) rows.push({ label: "cpu", value: cpu })
 
   // ---- RAM ----
   const ram = memoryBar(hw?.ram_used, hw?.ram_total)
