@@ -19,6 +19,7 @@
  *   3. http://127.0.0.1:8080 with no authentication
  */
 import { Plugin } from "@opencode/plugin/tui"
+import { TextAttributes } from "@opencode/plugin/tui"
 import { appendFileSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 
@@ -892,7 +893,9 @@ function renderBlock(
   const title = opts.options.title ?? "Strata"
   return (
     <box flexDirection="column">
-      <text {...fgProps(colors.muted)}>{title}</text>
+      <text {...fgProps(colors.text)} attributes={TextAttributes.BOLD}>
+        {title}
+      </text>
       {lines}
     </box>
   )
