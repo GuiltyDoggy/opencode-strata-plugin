@@ -10,6 +10,8 @@
  *   - prefill speed    (tok/s, from metrics.live.prefill_tok_s_mean while reading)
  *   - prompt reuse     (share of the prompt from KV cache, live or lifetime)
  *   - MoE placement    (share of experts resident in VRAM)
+ *   - expert cache hits (share of the newest request's expert lookups
+ *                        served from VRAM; hidden when the engine reports none)
  *   - MTP acceptance   (accepted vs offered speculative drafts, lifetime)
  *   - VRAM            (gpu_mem_used / gpu_mem_total, plus util/temp/power)
  *   - RAM             (ram_used / ram_total)
@@ -69,6 +71,12 @@ type Metrics = {
     /** engine generation of the request; a mismatch against engine.gen
      * means the cached prompt no longer describes the slot */
     gen?: number | null
+    /** share of the request's expert lookups served from the VRAM cache
+     * (0-1); null when the engine reports no expert-cache counters */
+    hit_rate?: number | null
+    /** share of routed experts read over PCIe or another GPU (0-1),
+     * when the engine reports one */
+    pcie_share?: number | null
   }>
   hardware?: {
     gpu_util?: number | null
@@ -174,6 +182,14 @@ function rate(n: number | null | undefined): string | null {
 function clampPercent(ratio: number | null | undefined): string | null {
   if (ratio == null || !Number.isFinite(ratio)) return null
   return `${Math.round(Math.max(0, Math.min(1, ratio)) * 100)}%`
+}
+
+/** "99.5%", one decimal, clamped to 0-100 — for figures Strata itself
+ * prints with one decimal: the expert cache hit rate reads 99.5%, where
+ * the integer rounding of clampPercent would say 100% */
+function pct1(ratio: number | null | undefined): string | null {
+  if (ratio == null || !Number.isFinite(ratio)) return null
+  return `${(Math.max(0, Math.min(1, ratio)) * 100).toFixed(1)}%`
 }
 
 // ---------------------------------------------------------------------------
@@ -960,6 +976,25 @@ function buildRows(
       label: "moe",
       value: clampPercent(ratio) ?? "-",
       note: `${compact(engine.vram_experts, 0)}/${compact(totalExperts, 0)}`,
+    })
+  }
+
+  // ---- expert cache hit ----
+  // share of the newest finished request's expert lookups served from the
+  // VRAM cache instead of host RAM, with the PCIe-read share beside it when
+  // the engine reports one. The counters are absent on unified memory (no
+  // cache to hit) and on native-pack serving, which omits them today, so
+  // the row stays hidden until a request carries a figure.
+  const lastReq = metrics?.requests?.[0]
+  const hit = pct1(lastReq?.hit_rate)
+  if (hit != null) {
+    rows.push({
+      label: "hit",
+      value: hit,
+      note:
+        lastReq?.pcie_share != null && Number.isFinite(lastReq.pcie_share)
+          ? `+${(Math.max(0, lastReq.pcie_share) * 100).toFixed(1)}% PCIe`
+          : undefined,
     })
   }
 

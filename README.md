@@ -7,6 +7,7 @@ An OpenCode v2 TUI plugin. The plugin polls a local Strata inference server and 
 - prefill: prompt-processing tok/s; the rolling mean stays on at idle
 - reuse: share of the prompt served from KV cache; live or lifetime
 - moe: share of expert weights resident in VRAM
+- hit: share of the newest finished request's expert lookups served from the VRAM cache, plus the PCIe-read share when reported; hidden when the engine reports no expert-cache counters
 - mtp: speculative draft acceptance (accepted vs offered), lifetime
 - vram: used vs total, with a bar
 - gpu: load, temperature, power
@@ -80,8 +81,9 @@ One poll every 2 s; one request in flight; 5 s timeout; backoff to 10 s on error
 - `hardware.ram_used` / `hardware.ram_total` → ram bar
 - `engine.max_context` → context-window denominator
 - `live.prompt_tokens` / `live.reused` / `live.prompt_read` / `live.generated` and `requests[0].prompt_tokens` / `output_tokens` → context bar
+- `requests[0].hit_rate` / `pcie_share` → hit row
 
-The moe and mtp rows stay hidden when the snapshot has no fitting fields. A missing metric shows `-`.
+The moe, mtp and hit rows stay hidden when the snapshot has no fitting fields. A missing metric shows `-`.
 
 ## Context bar
 
