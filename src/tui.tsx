@@ -412,8 +412,6 @@ export async function probeServer(endpoint: Endpoint): Promise<ServerKind> {
 export type PollState = {
   snapshot: Snapshot
   kind: ServerKind
-  /** true while the current session messages count as the context source */
-  contextSource: "session" | "engine"
 }
 
 export function createPoller(
@@ -431,7 +429,7 @@ export function createPoller(
   const intervalMs = opts.intervalMs ?? POLL_INTERVAL_MS
   const backoffMs = opts.backoffMs ?? POLL_BACKOFF_MS
   const timeoutMs = opts.timeoutMs ?? POLL_TIMEOUT_MS
-  const state: PollState = { snapshot: { failures: 0 }, kind: "unknown", contextSource: "engine" }
+  const state: PollState = { snapshot: { failures: 0 }, kind: "unknown" }
   const url = `${endpoint.baseUrl}/metrics`
 
   let stopped = false
@@ -492,123 +490,61 @@ export function createPoller(
 }
 
 // ---------------------------------------------------------------------------
-// Session context tokens
+// Strata engine slot state (context bar source)
 // ---------------------------------------------------------------------------
 
-/** Best-effort token count for the current session's context usage. */
-export function sessionContextTokens(state: any, sessionID: string | undefined): number | null {
-  if (!sessionID) return null
-  try {
-    const messages =
-      (state?.session?.messages?.(sessionID) as readonly any[] | undefined) ??
-      (state?.session?.message?.list?.(sessionID) as readonly any[] | undefined)
-    if (!messages || !Array.isArray(messages) || messages.length === 0) return null
-    // Prefer the token usage OpenCode reports per message; the largest value
-    // seen is the largest context the conversation has reached.
-    let best: number | null = null
-    for (const m of messages) {
-      const info = (m as any)?.info ?? m
-      const usage = info?.tokens ?? info?.usage ?? null
-      const candidates = [
-        usage?.input ?? usage?.promptTokens,
-        usage?.input != null ? (usage?.input ?? 0) + (usage?.output ?? 0) : undefined,
-        usage?.total,
-      ]
-      for (const c of candidates) {
-        if (typeof c === "number" && Number.isFinite(c) && (best == null || c > best)) best = c
-      }
-    }
-    return best
-  } catch {
-    return null
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Local query API fallback
-// ---------------------------------------------------------------------------
-
-/** The background service record: url and basic-auth password. */
-type ServiceInfo = { url: string; password?: string }
-
-let cachedService: ServiceInfo | null | undefined
-let cachedToken: { id: string; tokens: number | null; at: number } | undefined
-
-function serviceInfo(): ServiceInfo | null {
-  if (cachedService !== undefined) return cachedService
-  cachedService = null
-  try {
-    const home = homedir?.() ?? ""
-    const raw = readFileSync(`${home}/.local/state/opencode/service.json`, "utf8")
-    const j = JSON.parse(raw)
-    if (typeof j?.url === "string" && j.url) {
-      cachedService = { url: j.url.replace(/\/+$/, ""), password: j.password }
-    }
-  } catch {}
-  return cachedService
-}
-
-/** GET with basic auth (opencode:<password>), tolerant of failures. */
-async function serviceGet(path: string, timeoutMs = 3_000): Promise<any | undefined> {
-  const svc = serviceInfo()
-  if (!svc) return undefined
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const headers: Record<string, string> = { accept: "application/json" }
-    if (svc.password) {
-      headers.authorization =
-        `Basic ${Buffer.from(`opencode:${svc.password}`).toString("base64")}`
-    }
-    const res = await fetch(`${svc.url}${path}`, { headers, signal: controller.signal })
-    if (!res.ok) return undefined
-    return await res.json()
-  } catch {
-    return undefined
-  } finally {
-    clearTimeout(timer)
-  }
-}
+/** The latest slot record shown in the context bar. */
+let currentSlot: { id: number; tokens: number } | undefined
+/** false after the server answers /slots with 404 (no slot records). */
+let slotsSupported = true
 
 /**
- * Current session id + best token count, from the local service API.
- * The plugin context does not reliably expose the session record in v2.5,
- * so the sidebar's context bar reads the same records the session API does.
- * Results are cached for 2 s to stay cheap when the TUI renders often.
+ * The context size for the bar: a busy slot's prompt size when a slot is
+ * active, otherwise the slot's own record. A llama.cpp slot keeps the last
+ * full prompt size while idle, which is the number the monitor UI shows.
  */
-export async function querySessionTokens(): Promise<{
-  id: string | undefined
-  tokens: number | null
-} | null> {
-  const svc = serviceInfo()
-  if (!svc) return null
-  const sessions = await serviceGet("/api/session")
-  const list: any[] = Array.isArray(sessions?.data) ? sessions.data : Array.isArray(sessions) ? sessions : []
-  if (list.length === 0) return null
-  // pick the most recently updated session
-  const latest = [...list].sort(
-    (a, b) => Number(b?.time?.updated ?? 0) - Number(a?.time?.updated ?? 0),
-  )[0]
-  if (!latest?.id) return null
-  if (cachedToken && cachedToken.id === latest.id && Date.now() - cachedToken.at < 2_000) {
-    return { id: latest.id, tokens: cachedToken.tokens }
+function slotTokensFrom(slots: unknown): number | null {
+  if (!Array.isArray(slots)) return null
+  let kept: number | null = null
+  for (const s of slots) {
+    if (!s) continue
+    const n = s.n_prompt_tokens
+    if (typeof n !== "number" || !Number.isFinite(n) || n <= 0) continue
+    if (s.is_processing !== false) return n
+    if (kept == null) kept = n
   }
-  const messages = await serviceGet(`/api/session/${latest.id}/message`)
-  const mlist: any[] = Array.isArray(messages?.data) ? messages.data : Array.isArray(messages) ? messages : []
-  // the largest (input + output) seen is the largest context the
-  // conversation has reached (input holds the full prompt + cache read)
-  let best: number | null = null
-  for (const m of mlist) {
-    const info = m?.info ?? m
-    const usage = info?.tokens ?? null
-    const sum =
-      usage?.input != null
-        ? (usage.input ?? 0) + (usage.output ?? 0) + (usage.cache?.read ?? 0)
-        : undefined
-    if (typeof sum === "number" && Number.isFinite(sum) && (best == null || sum > best)) best = sum
+  return kept
+}
+/**
+ * Read the current slot-record context size from the Strata engine.
+ * This is the same record the Strata monitor UI shows. The read sends the
+ * provider key when one exists; a 404 stops future reads (the server may
+ * answer 404 without slot records). An idle slot still carries its last
+ * prompt size, so the read keeps producing a value across idle time.
+ */
+async function querySlotTokens(endpoint: Endpoint | DiscoveryResult): Promise<void> {
+  if (!slotsSupported) return
+  const ep: Endpoint =
+    "endpoint" in endpoint && (endpoint as DiscoveryResult).endpoint?.baseUrl
+      ? (endpoint as DiscoveryResult).endpoint
+      : (endpoint as Endpoint)
+  const base = ep.baseUrl
+  if (!base) return
+  try {
+    const list = await getJson(`${base}/slots`, ep.apiKey, 2_000)
+    const used = slotTokensFrom(list)
+    if (used == null) return
+    if (currentSlot == null || currentSlot.tokens !== used) {
+      debugLine(`context tokens: ${used} (slot from ${base})`)
+    }
+    currentSlot = { id: 0, tokens: used }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (/HTTP 404/.test(msg)) {
+      slotsSupported = false
+      debugLine("slot read: no /slots records (404); context bar disabled")
+    }
   }
-  cachedToken = { id: latest.id, tokens: best, at: Date.now() }
-  return { id: latest.id, tokens: best }
 }
 
 // ---------------------------------------------------------------------------
@@ -755,7 +691,7 @@ export default Plugin.define({
     // inside a reactive scope; a plain value is the fallback so the plugin
     // still loads in a runtime without a resolvable solid-js.
     let setValue: (state: PollState | undefined) => void
-    let getValue: (() => PollState | undefined) & { sessionTokens?: () => number | null }
+    let getValue: (() => PollState | undefined) & { slotTokens?: () => number | null }
     try {
       const solid = await import("solid-js")
       const [value, set] = solid.createSignal<PollState | undefined>(undefined)
@@ -777,23 +713,16 @@ export default Plugin.define({
     debugLine(setupLine)
     console.log(setupLine)
 
-    // session tokens come from OpenCode's local service API; refreshed on a
-    // slow loop and on every metrics poll, then shown in the context bar
-    let currentTokens: number | null = null
+    // context comes from the engine's own slot state (the same record the
+    // Strata monitor UI shows); refreshed on a slow loop and on every
+    // metrics poll, then shown in the context bar
     const pollTokens = async () => {
       try {
-        const r = await querySessionTokens()
-        if (r && r.tokens != null && r.tokens !== currentTokens) {
-          currentTokens = r.tokens
-          debugLine(`context tokens: ${r.tokens} (session ${r.id})`)
-          setValue(getValue())
-        } else if (r && r.tokens == null && currentTokens != null) {
-          // keep the last known count rather than flapping the bar
-        }
+        await querySlotTokens(endpoint)
+        setValue(getValue())
       } catch {}
     }
     const tokenTimer = setInterval(() => void pollTokens(), 5_000)
-    void pollTokens()
     stopFns.push(() => clearInterval(tokenTimer))
 
     disposePoller = startPoller(endpoint, {
@@ -805,7 +734,7 @@ export default Plugin.define({
     stopFns.push(disposePoller)
 
     // render reads tokens through this getter
-    getValue.sessionTokens = () => currentTokens
+    getValue.slotTokens = () => currentSlot?.tokens ?? null
 
     // -- slot --------------------------------------------------------------
     const slotKey = options.slot === "footer" ? "prompt.footer" : "sidebar.content"
@@ -855,7 +784,7 @@ export function startPoller(
 
 function renderBlock(
   context: any,
-  getValue: (() => PollState | undefined) & { sessionTokens?: () => number | null },
+  getValue: (() => PollState | undefined) & { slotTokens?: () => number | null },
   opts: { options: Record<string, any> },
 ): any {
   const state = getValue()
@@ -868,11 +797,11 @@ function renderBlock(
       : false
   const colors = themeColors(context)
 
-  // the session context is derived from OpenCode's own session storage; the
-  // engine's context window comes from the snapshot
+  // the used tokens come from the engine's slot record, not from OpenCode
+  // message history; the window size comes from the snapshot
   const maxCtx = state?.snapshot?.metrics?.engine?.max_context ?? null
   const width = SIDEBAR_WIDTH - 4
-  const contextTokens = (getValue.sessionTokens?.() ?? null) as number | null
+  const contextTokens = (getValue.slotTokens?.() ?? null) as number | null
 
   const rows: Row[] =
     showNa && !stale
