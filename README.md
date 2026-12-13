@@ -92,7 +92,7 @@ The plugin reads theme tokens on each render. The title uses the theme text colo
 
 ## Diagnostics
 
-`/tmp/strata-metrics-debug.log` records setup, poll failures with a masked key tag, context token changes, `/slots` failures (deduped to one line per distinct error), and render errors with a stack. The file rotates at 1 MiB. The OpenCode log misses plugin console output, so start there.
+`/tmp/strata-metrics-debug.log` records setup, poll failures with a masked key tag, context token changes, `/slots` failures (deduped to one line per distinct error), and render errors with a stack. The file is created owner-only (`0600`) and rotates at 1 MiB. The OpenCode log misses plugin console output, so start there.
 
 A poll failure does not clear the last read. The sidebar holds the previous data with a `stale Xs` note for the 10 s grace window, then switches to `n/a` with the failure count and the reason. Logs never contain the full key.
 

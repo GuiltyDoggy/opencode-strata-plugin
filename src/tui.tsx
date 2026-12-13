@@ -21,7 +21,7 @@
  *   3. http://127.0.0.1:8080 with no authentication
  */
 import { Plugin } from "@opencode/plugin/tui"
-import { appendFileSync, readFileSync, rmSync, statSync } from "node:fs"
+import { appendFileSync, chmodSync, readFileSync, rmSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 
 /** The TUI runtime's TextAttributes.BOLD (its shim hides the enum). */
@@ -325,6 +325,8 @@ function keyTag(apiKey: string | undefined): string {
 /** current size of the debug file in bytes; statSync runs once, on the first write */
 let debugBytes = 0
 let debugSized = false
+/** the live file has been chmodded 600; re-armed after each rotation */
+let debugChmodded = false
 
 function debugLine(msg: string): void {
   try {
@@ -332,7 +334,9 @@ function debugLine(msg: string): void {
     if (!debugSized) {
       try {
         debugBytes = statSync(DEBUG_FILE).size
-      } catch {}
+      } catch {
+        debugBytes = 0 // file absent; the first append creates it
+      }
       debugSized = true
     }
     if (debugBytes > 1024 * 1024) {
@@ -340,10 +344,19 @@ function debugLine(msg: string): void {
         rmSync(DEBUG_FILE)
       } catch {}
       debugBytes = 0
+      debugChmodded = false // the next append creates a fresh file
     }
     const line = `${new Date().toISOString()} ${msg}`
     debugBytes += Buffer.byteLength(line, "utf8") + 1
     appendFileSync(DEBUG_FILE, `${line}\n`)
+    // owner-only perms: the file carries a masked key tag, so it must not be
+    // world-readable; appendFileSync takes no mode, so set it once per file
+    if (!debugChmodded) {
+      try {
+        chmodSync(DEBUG_FILE, 0o600)
+      } catch {}
+      debugChmodded = true
+    }
   } catch {}
 }
 
