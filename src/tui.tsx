@@ -633,19 +633,20 @@ function toRGB(c: any): { r: number; g: number; b: number; one: boolean } | null
   return null
 }
 
-/** Blend a color toward another (default a neutral gray) by `amount` (0-1). */
+/** Blend a color toward another (default a neutral gray) by `amount` (0-1).
+ * Always a "#rrggbb" string: the runtime's fg parser rejects blends made
+ * of plain RGBA objects built here, and a string is the safest shape. */
 function dimColor(color: any, toward: any, amount = 0.35): any {
   const c = toRGB(color)
-  if (!c) return toward ?? color
+  if (!c) return toRGB(toward) ? toward : undefined
   const m = toRGB(toward) ?? (c.one ? { r: 0.45, g: 0.45, b: 0.45, one: true } : { r: 115, g: 115, b: 115, one: false })
   const mix = (a: number, b: number) => a + (b - a) * amount
   const r = mix(c.r, m.r)
   const g = mix(c.g, m.g)
   const b = mix(c.b, m.b)
-  const out = c.one
-    ? { r, g, b, a: color?.a ?? 1 }
-    : { r: Math.round(r), g: Math.round(g), b: Math.round(b), a: color?.a ?? 255 }
-  return out
+  const scale = (v: number) => Math.round(Math.max(0, Math.min(255, c.one ? v * 255 : v)))
+  const hex2 = (v: number) => scale(v).toString(16).padStart(2, "0")
+  return `#${hex2(r)}${hex2(g)}${hex2(b)}`
 }
 
 function buildRows(state: PollState | undefined, contextTokens: number | null, contextMax: number | null): Row[] {
@@ -958,7 +959,7 @@ function renderBlock(
   // box + padding
   const labelWidth = Math.max(...rows.map((r) => r.label.length), 8)
   // normal values are dimmed toward the muted color; warn/crit keep full color
-  const baseColor = dimColor(colors.text, colors.muted)
+  const baseColor = dimColor(colors.text, colors.muted) ?? colors.muted
   const lines = rows.map((row) => {
     const color = rowColor(row, colors) ?? baseColor
     const label = row.label.padEnd(labelWidth)
