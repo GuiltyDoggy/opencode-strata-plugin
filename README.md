@@ -75,7 +75,7 @@ One poll every 2 s; one request in flight; 5 s timeout; backoff to 10 s on error
 - `live.prefill_tok_s_mean` → prefill row; the last seen mean stays on at idle
 - `live.reused` / `live.prompt_total` → reuse row, per request
 - `totals.reused` / `totals.prompt_tokens` → reuse row, lifetime
-- `engine.vram_experts + engine.host_experts` → moe row
+- `engine.vram_experts + engine.host_experts` (q4-lite) or `engine.expert_slots` / `engine.experts` (main engine) → moe row
 - `totals.drafts_offered` / `totals.drafts_accepted`, `engine.drafting` → mtp row
 - `hardware.gpu_mem_used` / `hardware.gpu_mem_total` → vram bar
 - `hardware.gpu_util`, `hardware.gpu_temp`, `hardware.gpu_power` → gpu row

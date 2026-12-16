@@ -40,9 +40,12 @@ type Metrics = {
     max_context?: number
     version?: string
     arch?: string
-    /** share of MoE experts resident in VRAM and on the host */
+    /** share of MoE experts resident in VRAM and on the host (strata-q4-lite) */
     vram_experts?: number
     host_experts?: number
+    /** experts resident in VRAM and total experts (main strata engine) */
+    expert_slots?: number
+    experts?: number
     layers?: number
     /** speculative decoding kind, e.g. "mtp" (multi-token prediction) */
     drafting?: string
@@ -970,13 +973,17 @@ function buildRows(
 
   // ---- MoE placement ----
   // share of the experts resident in VRAM (the rest run on the host)
-  const totalExperts = (engine?.vram_experts ?? 0) + (engine?.host_experts ?? 0)
-  if (engine?.vram_experts != null && totalExperts > 0) {
-    const ratio = engine.vram_experts / totalExperts
+  const vramExperts = engine?.vram_experts ?? engine?.expert_slots
+  const totalExperts =
+    engine?.vram_experts != null && engine?.host_experts != null
+      ? engine.vram_experts + engine.host_experts
+      : engine?.experts
+  if (vramExperts != null && totalExperts != null && totalExperts > 0) {
+    const ratio = vramExperts / totalExperts
     rows.push({
       label: "moe",
       value: clampPercent(ratio) ?? "-",
-      note: `${compact(engine.vram_experts, 0)}/${compact(totalExperts, 0)}`,
+      note: `${compact(vramExperts, 0)}/${compact(totalExperts, 0)}`,
     })
   }
 
