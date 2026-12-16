@@ -1011,16 +1011,18 @@ function buildRows(
   const offered = metrics?.totals?.drafts_offered ?? 0
   const accepted = metrics?.totals?.drafts_accepted ?? 0
   const acRatio = offered > 0 ? accepted / offered : null
+  // "off" means no external drafter (MTP/DFlash2), but the engine can still
+  // report its built-in suffix drafts; don't label those as a drafter mode
+  const activeDrafter =
+    engine?.drafting && engine.drafting !== "off" ? engine.drafting : undefined
   if (engine?.drafting || acRatio != null) {
     rows.push({
       label: "draft",
       value: acRatio != null ? (clampPercent(acRatio) ?? "-") : (engine?.drafting ?? "-"),
       note:
-        acRatio != null && engine?.drafting
-          ? engine.drafting
-          : acRatio != null
-            ? "accepted"
-            : undefined,
+        acRatio != null
+          ? (activeDrafter ?? (engine?.drafting ? undefined : "accepted"))
+          : undefined,
     })
   }
 
