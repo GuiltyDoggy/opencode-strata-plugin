@@ -8,7 +8,7 @@ An OpenCode v2 TUI plugin. The plugin polls a local Strata inference server and 
 - reuse: share of the prompt served from KV cache; live or lifetime
 - moe: share of expert weights resident in VRAM
 - hit: share of the newest finished request's expert lookups served from the VRAM cache, plus the PCIe-read share when reported; hidden when the engine reports no expert-cache counters
-- mtp: speculative draft acceptance (accepted vs offered), lifetime
+- draft: speculative draft acceptance (accepted vs offered), lifetime
 - gpu: load, temperature, power
 - vram: used vs total, with a bar
 - cpu: load percentage; hidden when the engine reports none
@@ -76,7 +76,7 @@ One poll every 2 s; one request in flight; 5 s timeout; backoff to 10 s on error
 - `live.reused` / `live.prompt_total` → reuse row, per request
 - `totals.reused` / `totals.prompt_tokens` → reuse row, lifetime
 - `engine.vram_experts + engine.host_experts` (q4-lite) or `engine.expert_slots` / `engine.experts` (main engine) → moe row
-- `totals.drafts_offered` / `totals.drafts_accepted`, `engine.drafting` → mtp row
+- `totals.drafts_offered` / `totals.drafts_accepted`, `engine.drafting` → draft row
 - `hardware.gpu_mem_used` / `hardware.gpu_mem_total` → vram bar
 - `hardware.gpu_util`, `hardware.gpu_temp`, `hardware.gpu_power` → gpu row
 - `hardware.ram_used` / `hardware.ram_total` → ram bar
@@ -85,7 +85,7 @@ One poll every 2 s; one request in flight; 5 s timeout; backoff to 10 s on error
 - `live.prompt_tokens` / `live.reused` / `live.prompt_read` / `live.generated` and `requests[0].prompt_tokens` / `output_tokens` → context bar
 - `requests[0].hit_rate` / `pcie_share` → hit row
 
-The moe, mtp and hit rows stay hidden when the snapshot has no fitting fields. A missing metric shows `-`.
+The moe, draft and hit rows stay hidden when the snapshot has no fitting fields. A missing metric shows `-`.
 
 ## Context bar
 

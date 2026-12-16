@@ -12,7 +12,7 @@
  *   - MoE placement    (share of experts resident in VRAM)
  *   - expert cache hits (share of the newest request's expert lookups
  *                        served from VRAM; hidden when the engine reports none)
- *   - MTP acceptance   (accepted vs offered speculative drafts, lifetime)
+ *   - draft acceptance (accepted vs offered speculative drafts, lifetime)
  *   - VRAM            (gpu_mem_used / gpu_mem_total, plus util/temp/power)
  *   - RAM             (ram_used / ram_total)
  *   - CPU             (cpu, load percentage)
@@ -49,7 +49,7 @@ type Metrics = {
     layers?: number
     /** speculative decoding kind, e.g. "mtp" (multi-token prediction) */
     drafting?: string
-    /** live MTP acceptance rate fields, if the copy carries them */
+    /** live draft acceptance rate fields, if the copy carries them */
     spec?: string
     /** engine generation; bumps on restart and invalidates cached prompts */
     gen?: number
@@ -1006,14 +1006,14 @@ function buildRows(
     })
   }
 
-  // ---- MTP acceptance ----
+  // ---- draft acceptance ----
   // drafts accepted vs offered, lifetime; the spec kind shows when present
   const offered = metrics?.totals?.drafts_offered ?? 0
   const accepted = metrics?.totals?.drafts_accepted ?? 0
   const acRatio = offered > 0 ? accepted / offered : null
   if (engine?.drafting || acRatio != null) {
     rows.push({
-      label: "mtp",
+      label: "draft",
       value: acRatio != null ? (clampPercent(acRatio) ?? "-") : (engine?.drafting ?? "-"),
       note:
         acRatio != null && engine?.drafting
